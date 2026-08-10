@@ -1,127 +1,121 @@
-# Demo Video Script — 2:50
+# Demo Video Script — 2:55
 
-Target: under 3:00 (hard limit). Record 1280x720 or 1080p. Keep the DataHub UI,
-the Control Center and a terminal open on separate tabs before you hit record.
+Hard limit 3:00. Record at 1080p. There is more material than time now, so the
+cut list at the bottom matters: drop from the bottom up, never the last beat.
 
 ## Before recording
 
 ```bash
-# 1. DataHub up
 datahub docker quickstart
 
-# 2. Seed everything from the repo root
 datahub ingest -c fiction-retail/ingest.yaml
 python fiction-retail/add_metadata.py
 python fiction-retail/add_lineage.py
 python fiction-retail/add_ml_models.py
 python add_pii_term.py
 
-# 3. Agent
+export GITHUB_TOKEN=$(gh auth token)
 python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
-
-# 4. UI
 cd frontend && npm run dev -- --port 5175
 ```
 
-Open these tabs in advance:
+Tabs to open in advance:
 - **T1** Control Center — http://localhost:5175/
-- **T2** DataHub lineage for `customers` — http://localhost:9002
-- **T3** DataHub schema view of `customers`, `email` field (PII term visible)
-- **T4** terminal, cleared
+- **T2** PR #1 — https://github.com/minhtrix/datahub-model-guardian/pull/1
+- **T3** DataHub lineage for `customers`
+- **T4** DataHub schema view of `customers` (PII term on `email` visible)
+- **T5** terminal, cleared
 
-Reset before each take: the dataset keeps the `MLGuardBlocked` tag from the last
-run. Remove it in DataHub, or just don't show the tag panel until the block.
+Reset before each take: re-run the webhook with `repo` + `commit_sha` so PR #1
+is red again, and remove the `MLGuardApproved` tag if a previous take approved.
 
 ---
 
-## 0:00 – 0:25 · The problem
+## 0:00 – 0:20 · The problem
 
-> "This is a pull request that drops a legacy column called `email`. Every
-> schema linter in existence will approve it — the SQL is valid.
+> "This pull request drops a column called `email`. Every schema linter will
+> approve it — the SQL is valid. Whether it's *safe* has nothing to do with the
+> SQL. It depends on what consumes that column downstream, and what the column
+> means. That's not in the diff. It's in the catalog."
+
+**Screen:** T2, the PR diff — one line, `ALTER TABLE customers DROP COLUMN email`.
+
+## 0:20 – 1:05 · Column-level impact — the core
+
+> "Model Guardian receives the diff and walks DataHub's lineage. A table is
+> never wired straight to a model: `customers` feeds a feature table, which
+> feeds a training job, which trains the model.
 >
-> But whether this change is safe has nothing to do with the SQL. It depends on
-> who consumes that column downstream, and what the column *means*. That
-> information isn't in the diff. It's in the catalog."
+> Most tools stop at 'something downstream is affected'. This reads DataHub's
+> fine-grained lineage and names the casualty: the feature `email_domain`,
+> computed as `SPLIT(email, '@')[1]`, stops being computable. That's the thing
+> an ML engineer can act on.
+>
+> And it isn't guessing from graph distance — the model is three hops away. It's
+> marked confirmed because a feature it trains on comes from the dropped column.
+> Evidence, not proximity."
 
-**Screen:** T1, the GitHub panel on the right showing PR #42.
+**Screen:** T1, press **6. Trigger PR Webhook**. Hold the "Features destroyed by
+this change" table for ~4 seconds. Then T3 briefly to show the same path in
+DataHub's own lineage view.
 
-## 0:25 – 0:50 · What the agent is asked
+## 1:05 – 1:35 · It blocks the merge
 
-> "Model Guardian sits in CI. It receives the schema diff and asks DataHub two
-> questions: does any ML model depend on this table, and does this column carry
-> a governance classification?"
+> "This isn't a message in my own dashboard. The agent posts a failing status on
+> the real commit. `model-guardian/schema` is a required check, so the merge
+> button is gone — and the status says exactly why."
 
-**Screen:** T4, show the actual request:
+**Screen:** T2, reload. Show the red check reading *"Dropping email destroys
+feature(s) email_domain; breaks customer_ltv_model"*, then scroll to the
+disabled merge button.
 
-```bash
-curl -X POST http://localhost:8000/webhook/schema-change \
-  -H 'Content-Type: application/json' \
-  -d '{"dataset_urn":"urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)",
-       "old_fields":[{"name":"customer_id","type":"VARCHAR"},{"name":"email","type":"VARCHAR"}],
-       "new_fields":[{"name":"customer_id","type":"VARCHAR"}],
-       "actor":"dataeng-alice"}'
+## 1:35 – 2:05 · Ask before you write
+
+> "The better place to catch this is before the pull request exists. The guard
+> is also an MCP server, so the agent writing the migration can just ask."
+
+**Screen:** T5, in Claude Code:
+
+```
+what breaks if I drop the email column from fiction-retail customers?
 ```
 
-## 0:50 – 1:30 · The traversal (the core)
+Show the answer naming `email_domain` and `customer_ltv_model`.
 
-> "A table is almost never wired directly to a model. The real path runs through
-> a training job: the dataset is *consumed by* `train_customer_ltv_model`, which
-> *trains* `customer_ltv_model`. A one-hop lookup finds nothing, so the agent
-> walks the graph breadth-first.
->
-> It separates what it found. `customer_ltv_model` trains directly on this
-> table. `demand_forecast_model` is only reachable through `orders`, so it's
-> reported as indirect and lower confidence — the agent doesn't overstate what
-> the graph told it."
+> "Same code path as CI. The agent and the pipeline cannot disagree."
 
-**Screen:** T2, DataHub's own lineage view — trace `customers` → job → model with
-the cursor. Then cut to T1 showing the two model nodes with their labels.
+## 2:05 – 2:35 · The human stays in charge
 
-## 1:30 – 2:05 · Column-level impact (the strongest beat)
+> "A guard that can't be overridden gets disabled. Approving the override swaps
+> the tag in DataHub, closes the assertion, and releases the merge button — and
+> the green check still says it was an override, not a clean bill of health."
 
-> "Here's what makes this actionable. Most tools stop at 'a model downstream is
-> affected'. Model Guardian reads DataHub's fine-grained lineage and names the
-> feature: `email_domain`, computed as `SPLIT(email, '@')[1]`, stops being
-> computable. That's what an ML engineer needs to know.
->
-> And it doesn't guess from graph distance — the model is three hops away
-> through a feature table. It's marked confirmed because a feature it trains on
-> is derived from the dropped column. Evidence, not proximity.
->
-> The column also carries the glossary term `PII`, so this stops being a
-> migration and becomes a governance review."
+**Screen:** T1, **Force Override**. Then T2 reload: green check reading
+*"Override by minh: accepted risk, ML team migrating"*, merge button available.
 
-**Screen:** T1, the "Features destroyed by this change" table, then the Glossary
-Terms panel (`email → PII`), then the Agent Impact Analysis. Hold the feature
-table for ~4 seconds — it's the shot people will remember.
+## 2:35 – 2:55 · Prove it isn't scripted
 
-## 2:00 – 2:30 · It writes back
+> "None of this is hardcoded. Remove the PII term in DataHub, re-run, and the
+> governance finding disappears — same code, different graph. And if DataHub is
+> unreachable the agent returns 503 and refuses to rule, because approving a
+> change on no evidence is the one thing a CI gate must never do."
 
-> "The block isn't just a message in my own UI. The agent tags the dataset
-> `MLGuardBlocked` and raises a schema Assertion with a failed run event — so
-> the block shows up in DataHub's Validation tab for anyone who looks at this
-> table, and it proposes a deprecation instead of the drop."
-
-**Screen:** T2 → reload the dataset page, show the tag, then the Validation tab
-with the failed assertion. Cut back to T1's SQL patch.
-
-## 2:30 – 2:50 · Prove it isn't scripted
-
-> "None of this is hardcoded. If I remove the PII term in DataHub and re-run,
-> the governance finding disappears — same code, different graph. And if DataHub
-> is unreachable, the agent returns 503 and refuses to rule, because approving a
-> change on no evidence is the one failure mode you can't have in CI."
-
-**Screen:** T3, delete the PII term on `email`. Back to T1, press **6. Trigger PR
-Webhook**. Show the report without the PII paragraph.
+**Screen:** T4, delete the PII term on `email`. Back to T1, trigger again, show
+the report without the PII paragraph.
 
 ---
+
+## Cut list, in order
+
+1. The DataHub lineage view at 1:05 (T3) — nice, not load-bearing
+2. The 3D pitch demo — do not show it at all unless you finish early
+3. The override beat (2:05) — painful to lose, but the block matters more
+4. Never cut 2:35. If the reasoning looks scripted, nothing else counts.
 
 ## Notes
 
-- The single most convincing beat is the last one. If you're running long, cut
-  the 3D demo and the write-back detail, never this.
-- Don't say "AI analysis" — the reasoning is deterministic and that's a strength
+- Don't say "AI analysis". The reasoning is deterministic and that is a feature
   in a CI gate. Say "the agent reads the graph and decides".
-- Don't show the `/demo` 3D scene unless you have spare seconds; it's a pitch
-  visual, not evidence.
+- Say "confirmed by column-level lineage", not "probably affected".
+- If a button click seems not to register in the Control Center, click again —
+  don't narrate it.
