@@ -1,10 +1,23 @@
 from fastapi import FastAPI, HTTPException, Body
 from pydantic import BaseModel
 from typing import List, Dict, Any
-from .guard import ModelGuardian
+from .guard import ModelGuardian, LineageUnavailable
 import logging
+import subprocess
+import os
+import sys
+from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(title="DataHub Model Guardian API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 guardian = ModelGuardian()
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -26,9 +39,19 @@ def handle_schema_change(request: SchemaChangeRequest):
     Simulates receiving a webhook when a dataset schema is changed (e.g. via dbt or Airflow).
     """
     log.info(f"Received schema change event for {request.dataset_urn}")
-    
+
     # 1. TRACE: Sind ML-Modelle betroffen?
-    impacted_models = guardian.trace_to_ml_models(request.dataset_urn)
+    try:
+        depths = guardian.trace_ml_models_with_depth(request.dataset_urn)
+        impacted_models = sorted(depths, key=lambda u: (depths[u], u))
+        direct_models = guardian.direct_ml_models(depths)
+    except LineageUnavailable as e:
+        # The graph is the only source of truth here. If it is unreachable we
+        # cannot say the change is safe, so we fail loudly instead of allowing.
+        raise HTTPException(
+            status_code=503,
+            detail=f"DataHub lineage unavailable, refusing to rule on this change: {e}",
+        )
     if not impacted_models:
         return {"status": "ALLOWED", "reason": "No downstream ML models found."}
         
@@ -38,7 +61,9 @@ def handle_schema_change(request: SchemaChangeRequest):
         return {"status": "ALLOWED", "reason": "Schema changes are non-breaking for downstream ML."}
         
     # 3. BLOCK: Kritische Änderungen blockieren und DataHub updaten
-    report = guardian.block_change(request.dataset_urn, violations, impacted_models, missing_columns)
+    report = guardian.block_change(
+        request.dataset_urn, violations, impacted_models, missing_columns, direct_models
+    )
     
     # Return 422 to inform the calling system (e.g. CI/CD Pipeline) that the change is rejected
     # In a real webhook, we might just return 200 with the payload, depending on the architecture.
@@ -64,3 +89,44 @@ def approve_change(request: ApprovalRequest):
     guardian.emitter.emit(mcp_tag)
     
     return {"status": "APPROVED", "dataset": request.dataset_urn, "actor": request.approver}
+
+class ScriptRunRequest(BaseModel):
+    script_name: str
+    args: List[str] = []
+
+@app.post("/api/run-script")
+def run_script(request: ScriptRunRequest):
+    allowed_scripts = [
+        "add_pii_term.py", 
+        "seed_data.py", 
+        "fiction-retail/add_lineage.py",
+        "fiction-retail/add_metadata.py",
+        "fiction-retail/add_ml_models.py",
+        "datahub" # for datahub ingest
+    ]
+    if request.script_name not in allowed_scripts:
+        raise HTTPException(status_code=400, detail="Script not allowed")
+    
+    log.info(f"Running script: {request.script_name} {' '.join(request.args)}")
+    try:
+        # Use the interpreter that is running this API, so the demo works on
+        # Windows, macOS and Linux without hardcoded venv paths.
+        if request.script_name == "datahub":
+            # `datahub` is a console script; invoking it via -m keeps us on the
+            # same interpreter instead of relying on it being on PATH.
+            cmd = [sys.executable, "-m", "datahub.entrypoints"] + request.args
+        else:
+            cmd = [sys.executable, request.script_name] + request.args
+
+        result = subprocess.run(
+            cmd, 
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
+            capture_output=True, 
+            text=True,
+            check=True
+        )
+        return {"status": "SUCCESS", "output": result.stdout}
+    except subprocess.CalledProcessError as e:
+        log.error(f"Script failed: {e.stderr}")
+        raise HTTPException(status_code=500, detail=f"Script failed: {e.stderr}")
+

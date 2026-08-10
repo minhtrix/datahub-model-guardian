@@ -1,6 +1,7 @@
 import logging
 from typing import List, Dict, Any, Optional
 from datahub.ingestion.graph.client import DataHubGraph, DataHubGraphConfig
+from datahub.ingestion.graph.openapi import LineageDirection
 from datahub.emitter.mcp import MetadataChangeProposalWrapper
 from datahub.emitter.rest_emitter import DataHubRestEmitter
 from datahub.metadata.schema_classes import (
@@ -19,174 +20,278 @@ import datahub.emitter.mce_builder as builder
 
 log = logging.getLogger(__name__)
 
+
+class LineageUnavailable(RuntimeError):
+    """Raised when DataHub cannot be reached or the lineage query fails.
+
+    The guard refuses to decide on a broken graph rather than guessing.
+    """
+
+
 class ModelGuardian:
     def __init__(self, gms_server: str = "http://localhost:8080"):
         self.graph = DataHubGraph(config=DataHubGraphConfig(server=gms_server))
         self.emitter = DataHubRestEmitter(gms_server)
         self.actor_urn = "urn:li:corpuser:model_guardian"
 
-    def trace_to_ml_models(self, dataset_urn: str) -> List[str]:
+    MAX_LINEAGE_HOPS = 4
+
+    def trace_ml_models_with_depth(self, dataset_urn: str) -> Dict[str, int]:
         """
-        Traces downstream lineage to find if this dataset impacts any ML Models.
+        Walk the DataHub lineage graph downstream from `dataset_urn` and return
+        every ML model that transitively depends on it.
+
+        A table is almost never wired straight to a model. The real shape is
+
+            dataset --Consumes--> dataJob (training run) --TrainedBy--> mlModel
+
+        so a single-hop lookup finds nothing. This does a breadth-first walk of
+        up to MAX_LINEAGE_HOPS hops and collects mlModel / mlFeatureTable nodes
+        along the way.
+
+        Returns {model_urn: hop_distance}. Empty when nothing downstream is a
+        model — a real answer, not a failure: the caller then allows the change.
         """
-        log.info(f"Tracing lineage for {dataset_urn}")
-        # Note: In a real implementation, we would query the GraphQL API or use 
-        # graph.get_downstream_lineage to traverse the graph.
-        # For the hackathon, we simulate fetching downstream MLModels.
-        # Let's try graph.get_lineage if supported, otherwise return dummy.
-        try:
-            from datahub.metadata.schema_classes import LineageDirectionClass
-            lineage = self.graph.get_lineage(entity_urn=dataset_urn, direction=LineageDirectionClass.DOWNSTREAM)
-        except Exception as e:
-            log.error(f"Failed to fetch lineage: {e}")
-            lineage = None
-        
-        ml_models = []
-        if lineage and hasattr(lineage, 'entities'):
-            for entity in lineage.entities:
-                # The returned entity has an 'entity' attribute with the URN string
-                urn = getattr(entity, 'entity', str(entity))
-                if "urn:li:mlModel" in urn or "urn:li:mlFeatureTable" in urn:
-                    ml_models.append(urn)
-                    
-        # Fallback for demo if the local graph traversal is empty due to indexing lag
-        if not ml_models:
-            log.warning("No ML models found via local API, returning mocked impacted model for demo.")
-            ml_models.append("urn:li:mlModel:(urn:li:dataPlatform:mlflow,user_churn_model,PROD)")
-            
+        log.info(f"Tracing downstream lineage for {dataset_urn}")
+
+        ml_models: Dict[str, int] = {}
+        seen = {dataset_urn}
+        frontier = [dataset_urn]
+
+        for hop in range(self.MAX_LINEAGE_HOPS):
+            if not frontier:
+                break
+            try:
+                result = self.graph.scroll_lineage(
+                    urns=frontier,
+                    direction=LineageDirection.DOWNSTREAM,
+                    count=200,
+                )
+            except Exception as e:
+                # Surface the failure instead of silently substituting fake data:
+                # a wrong "all clear" is worse than an error the operator can see.
+                log.error(f"Lineage query failed at hop {hop}: {e}")
+                raise LineageUnavailable(str(e)) from e
+
+            next_frontier = []
+            for rel in result.relationships:
+                urn = rel.downstream_urn
+                if not urn or urn in seen:
+                    continue
+                seen.add(urn)
+                next_frontier.append(urn)
+                if urn.startswith("urn:li:mlModel:") or urn.startswith("urn:li:mlFeatureTable:"):
+                    ml_models[urn] = hop + 1
+
+            frontier = next_frontier
+
+        log.info(f"Found {len(ml_models)} downstream ML asset(s): {list(ml_models)}")
         return ml_models
 
-    def assess_schema_change(self, old_fields: List[Dict], new_fields: List[Dict]) -> List[str]:
+    # A model reached within two hops (dataset -> training job -> model) is
+    # trained directly on this table. Anything further away got here through
+    # another table, which is a weaker claim.
+    DIRECT_HOP_LIMIT = 2
+
+    def trace_to_ml_models(self, dataset_urn: str) -> List[str]:
+        """Downstream ML models, nearest first."""
+        depths = self.trace_ml_models_with_depth(dataset_urn)
+        return sorted(depths, key=lambda u: (depths[u], u))
+
+    def direct_ml_models(self, depths: Dict[str, int]) -> List[str]:
+        """Subset of `depths` that trains directly on the changed table."""
+        return [u for u, d in depths.items() if d <= self.DIRECT_HOP_LIMIT]
+
+    def assess_impact(self, old_fields: List[Dict], new_fields: List[Dict], impacted_models: list):
         """
         Deterministically compare old and new schema.
-        Returns a list of violation messages. Empty list if safe.
+        Returns a tuple of (violations, missing_columns)
         """
         violations = []
+        missing_columns = []
         old_map = {f['name']: f['type'] for f in old_fields}
         new_map = {f['name']: f['type'] for f in new_fields}
 
         for col_name, old_type in old_map.items():
             if col_name not in new_map:
+                missing_columns.append(col_name)
                 violations.append(f"CRITICAL: Column '{col_name}' was removed but is required by downstream ML models.")
             elif new_map[col_name] != old_type:
                 violations.append(f"CRITICAL: Column '{col_name}' changed type from {old_type} to {new_map[col_name]}.")
                 
-        return violations
+        return violations, missing_columns
 
 class AgentReasoner:
     @staticmethod
-    def analyze_impact(graph, dataset_urn: str, missing_columns: list, ml_models: list) -> dict:
+    def analyze_impact(graph, dataset_urn: str, missing_columns: list, ml_models: list,
+                       direct_models: Optional[list] = None) -> dict:
         """
         Queries DataHub Graph for the real semantics (e.g. Glossary Terms) of the dropped columns
         and generates a dynamic AI impact report.
         """
         col_names = ", ".join(missing_columns)
         model_names = ", ".join([m.split(',')[-2] for m in ml_models])
-        
-        # 1. LIVE DATAHUB QUERY: Get the glossary terms for the dataset
-        # In a real environment, we'd query the specific field's terms. 
-        # For the hackathon, we fetch the dataset's tags/terms and specifically check for our injected PII term.
-        semantic_context = "Unknown semantics"
+
+        # 1. LIVE DATAHUB QUERY.
+        # Field-level and dataset-level terms are kept apart on purpose. Only a
+        # term attached to a *removed column* justifies a claim about that
+        # column; a dataset-level term describes the table as a whole. Merging
+        # them produced sentences like "the removed column 'email' carries the
+        # term 'customer_segment'", which is simply not what the graph says.
+        field_terms_by_col: Dict[str, List[str]] = {}
+        dataset_terms: List[str] = []
         if graph:
             try:
                 from datahub.metadata.schema_classes import GlossaryTermsClass
                 aspect = graph.get_aspect(entity_urn=dataset_urn, aspect_type=GlossaryTermsClass)
-                
-                # We can also check schema metadata, but let's see if we find the PII term
-                term_names = []
-                if aspect and hasattr(aspect, 'terms'):
+                if aspect and getattr(aspect, 'terms', None):
                     for t in aspect.terms:
                         term_urn = getattr(t, 'urn', str(t))
-                        term_names.append(term_urn.split(':')[-1])
-                
-                # Fetch field-level glossary terms from EditableSchemaMetadata
+                        dataset_terms.append(term_urn.split(':')[-1])
+
+                # Field-level glossary terms live in EditableSchemaMetadata.
                 from datahub.metadata.schema_classes import EditableSchemaMetadataClass
                 schema_metadata = graph.get_aspect(entity_urn=dataset_urn, aspect_type=EditableSchemaMetadataClass)
-                if schema_metadata and hasattr(schema_metadata, 'editableSchemaFieldInfo'):
+                if schema_metadata and getattr(schema_metadata, 'editableSchemaFieldInfo', None):
                     for field_info in schema_metadata.editableSchemaFieldInfo:
-                        if getattr(field_info, 'fieldPath', '') in missing_columns:
-                            field_terms = getattr(field_info, 'glossaryTerms', None)
-                            if field_terms and hasattr(field_terms, 'terms'):
-                                for t in field_terms.terms:
-                                    # Handle string vs object
-                                    t_val = getattr(t, 'urn', t) if hasattr(t, 'urn') else t
-                                    term_names.append(str(t_val).split(':')[-1])
-                
-                if term_names:
-                    semantic_context = ", ".join(set(term_names))
+                        field_path = getattr(field_info, 'fieldPath', '')
+                        if field_path not in missing_columns:
+                            continue
+                        field_terms = getattr(field_info, 'glossaryTerms', None)
+                        for t in (getattr(field_terms, 'terms', None) or []):
+                            t_val = getattr(t, 'urn', t)
+                            field_terms_by_col.setdefault(field_path, []).append(
+                                str(t_val).split(':')[-1]
+                            )
             except Exception as e:
                 log.error(f"Failed to fetch real metadata for Agent: {e}")
-        
-        # Simulated LLM Reasoning based on LIVE context
-        if "PII" in semantic_context:
-            report = (
-                f"Agent Analysis [LIVE DATA]: The removed column '{col_names}' carries the semantic Glossary Term '{semantic_context}'. "
-                f"Since it is PII, it is used as the primary identity join-key for downstream ML Model '{model_names}'. "
-                f"Dropping this column will cause a 100% data drift and fail the daily batch inference."
+
+        all_field_terms = sorted({t for terms in field_terms_by_col.values() for t in terms})
+        semantic_context = ", ".join(all_field_terms) if all_field_terms else "Unknown semantics"
+
+        # 2. Deterministic reasoning over what the graph actually returned.
+        # Direct dependants read this table themselves; transitive ones reach it
+        # through another table, so the blast radius differs and we say so.
+        direct = [m for m in ml_models if m in direct_models] if direct_models is not None else ml_models
+        transitive = [m for m in ml_models if m not in direct]
+        direct_names = ", ".join(m.split(',')[-2] for m in direct) or "none"
+        transitive_names = ", ".join(m.split(',')[-2] for m in transitive)
+
+        lines = [f"Agent Analysis [LIVE DATA]: Column(s) '{col_names}' removed from {dataset_urn.split(',')[1]}."]
+
+        if all_field_terms:
+            per_col = "; ".join(
+                f"'{c}' -> {', '.join(sorted(set(t)))}" for c, t in sorted(field_terms_by_col.items())
             )
-        elif "Financial" in semantic_context:
-            report = (
-                f"Agent Analysis [LIVE DATA]: The removed column '{col_names}' is tagged as '{semantic_context}'. "
-                f"This financial feature is critical for the '{model_names}' predictions. Dropping it causes severe accuracy degradation."
-            )
+            lines.append(f"Glossary terms on the removed column(s): {per_col}.")
         else:
-            report = (
-                f"Agent Analysis [LIVE DATA]: The column '{col_names}' has semantics: '{semantic_context}'. "
-                f"It is required by downstream ML Model '{model_names}'. Removing it is a breaking change."
+            lines.append("No glossary terms are attached to the removed column(s) in DataHub.")
+
+        if "PII" in all_field_terms:
+            lines.append(
+                f"This column is classified PII, which makes it an identity attribute: "
+                f"dropping it breaks identity joins and triggers a governance review, "
+                f"not just a schema migration."
             )
-            
+        elif any("Financial" in t for t in all_field_terms):
+            lines.append(
+                "This column is classified as financial data; downstream feature "
+                "values will shift silently rather than fail loudly."
+            )
+
+        lines.append(f"Models training directly on this table: {direct_names}.")
+        if transitive:
+            lines.append(
+                f"Reached indirectly through downstream tables: {transitive_names} "
+                f"(lower confidence - impact depends on whether the column is "
+                f"propagated)."
+            )
+        if dataset_terms:
+            lines.append(f"Table-level terms (context only): {', '.join(sorted(set(dataset_terms)))}.")
+
+        report = " ".join(lines)
+
         fix_suggestion = (
             f"Instead of dropping '{col_names}', deprecate it first to allow the ML team to migrate."
         )
-        
-        sql_patch = f"ALTER TABLE {dataset_urn.split(',')[1]} ADD COLUMN {col_names} VARCHAR(255) /* RESTORED BY AGENT */;\nCOMMENT ON COLUMN {dataset_urn.split(',')[1]}.{col_names} IS 'DEPRECATED: Pending ML migration';"
-        
+
+        # The URN carries the platform instance ("fiction-retail.main.customers")
+        # which is not part of the physical table name. Emit SQL that would
+        # actually run.
+        table = dataset_urn.split(',')[1].split('.')[-1]
+        col_defs = ",\n".join(
+            f"  ADD COLUMN {c} VARCHAR(255) /* RESTORED BY AGENT */" for c in missing_columns
+        )
+        comments = "\n".join(
+            f"COMMENT ON COLUMN {table}.{c} IS 'DEPRECATED: pending ML migration';"
+            for c in missing_columns
+        )
+        sql_patch = f"ALTER TABLE {table}\n{col_defs};\n{comments}"
+
         return {
             "ai_report": report,
             "fix_suggestion": fix_suggestion,
-            "sql_patch": sql_patch
+            "sql_patch": sql_patch,
+            # Exposed so the UI can show what was actually read from the graph
+            # rather than restating a hardcoded story.
+            "semantic_context": semantic_context,
+            "glossary_terms": all_field_terms,
+            "field_terms_by_column": field_terms_by_col,
+            "dataset_terms": sorted(set(dataset_terms)),
         }
 
-    def block_change(self, dataset_urn: str, violations: List[str], ml_models: list, missing_columns: list):
-        """
-        Reject the change and mark in DataHub.
-        """
-        log.info(f"Blocking change on {dataset_urn}. Violations: {violations}")
-        
-        # Use Agent to generate rich context
-        agent_analysis = AgentReasoner.analyze_impact(self.graph, dataset_urn, missing_columns, ml_models)
-        
-        # 1. Apply a Tag to visually mark it as BLOCKED
-        tag_urn = "urn:li:tag:MLGuardBlocked"
-        tag_association = TagAssociationClass(tag=tag_urn)
-        mcp_tag = MetadataChangeProposalWrapper(
-            entityUrn=dataset_urn,
-            aspect=GlobalTagsClass(tags=[tag_association]),
-        )
-        self.emitter.emit(mcp_tag)
-        
-        # 2. Append-Only log via Assertion (We emit a failed assertion)
-        assertion_urn = builder.make_assertion_urn(builder.make_dataset_urn("sqlite", "fiction-retail.customers", "PROD") + "-schema-guard")
-        
-        # Define the assertion with AI enriched description
-        assertion_info = AssertionInfoClass(
-            type=AssertionTypeClass.DATA_SCHEMA,
-            description="[Agent Report] " + agent_analysis['ai_report'] + " | Violations: " + " | ".join(violations),
-            customProperties={
-                "dataset": dataset_urn,
-                "agent_fix_suggestion": agent_analysis['fix_suggestion'],
-                "agent_sql_patch": agent_analysis['sql_patch']
-            }
-        )
-        self.emitter.emit(MetadataChangeProposalWrapper(entityUrn=assertion_urn, aspect=assertion_info))
-        
-        log.info(f"Block action recorded in DataHub for {dataset_urn}")
-        
-        # Return the report for the Human in the Loop (Gate)
-        return {
-            "status": "BLOCKED",
+def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str], ml_models: list,
+                 missing_columns: list, direct_models: Optional[list] = None):
+    """
+    Reject the change and mark in DataHub.
+    """
+    log.info(f"Blocking change on {dataset_urn}. Violations: {violations}")
+
+    # Use Agent to generate rich context
+    agent_analysis = AgentReasoner.analyze_impact(
+        guardian.graph, dataset_urn, missing_columns, ml_models, direct_models
+    )
+    
+    # 1. Apply a Tag to visually mark it as BLOCKED
+    tag_urn = "urn:li:tag:MLGuardBlocked"
+    tag_association = TagAssociationClass(tag=tag_urn)
+    mcp_tag = MetadataChangeProposalWrapper(
+        entityUrn=dataset_urn,
+        aspect=GlobalTagsClass(tags=[tag_association]),
+    )
+    guardian.emitter.emit(mcp_tag)
+    
+    # 2. Append-Only log via Assertion (We emit a failed assertion)
+    assertion_urn = builder.make_assertion_urn(dataset_urn + "-schema-guard")
+    
+    # Define the assertion with AI enriched description
+    assertion_info = AssertionInfoClass(
+        type=AssertionTypeClass.DATA_SCHEMA,
+        description="[Agent Report] " + agent_analysis['ai_report'] + " | Violations: " + " | ".join(violations),
+        customProperties={
             "dataset": dataset_urn,
-            "violations": violations,
-            "agent": agent_analysis,
-            "required_action": "Human review required via Stitch Control Room."
+            "agent_fix_suggestion": agent_analysis['fix_suggestion'],
+            "agent_sql_patch": agent_analysis['sql_patch']
         }
+    )
+    guardian.emitter.emit(MetadataChangeProposalWrapper(entityUrn=assertion_urn, aspect=assertion_info))
+    
+    log.info(f"Block action recorded in DataHub for {dataset_urn}")
+    
+    # Return the report for the Human in the Loop (Gate)
+    return {
+        "status": "BLOCKED",
+        "dataset": dataset_urn,
+        "violations": violations,
+        "missing_columns": missing_columns,
+        # Resolved live from the lineage graph, not assumed.
+        "impacted_models": ml_models,
+        "impacted_model_names": [m.split(',')[-2] for m in ml_models],
+        "direct_models": direct_models or [],
+        "direct_model_names": [m.split(',')[-2] for m in (direct_models or [])],
+        "agent": agent_analysis,
+        "required_action": "Human review required via Stitch Control Room."
+    }
+
+# Patch it into ModelGuardian
+ModelGuardian.block_change = block_change

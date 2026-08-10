@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Local artifacts
+*.log
+.DS_Store
+
+# Accidental empty SQLite file created when the ingest recipe is run
+# from the wrong working directory. The real dataset lives in
+# fiction-retail/fiction-retail.db and IS committed.
+/fiction-retail.db

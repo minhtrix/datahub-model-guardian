@@ -1,22 +1,122 @@
 # DataHub Model Guardian
 
-**Hackathon-Einreichung: Build with DataHub (Track 3/1)**
+An agent that shifts ML governance left. It intercepts breaking schema changes in
+CI/CD by asking the DataHub context graph a question a linter cannot answer:
+**does any ML model actually depend on this column, and what does the column mean?**
 
-## Problem
-Ein Data Engineer ändert ein Tabellen-Schema. Am Ende der Lineage-Kette hängt ein ML-Modell. Es bricht unbemerkt. DataHub weiß das (Lineage + ML-Metadaten) — aber niemand blockiert die Änderung.
+A schema diff on its own is not a decision. `DROP COLUMN email` is harmless on a
+staging table and a production incident on a table that feeds a live model. The
+difference lives in metadata — lineage and glossary terms — which is exactly what
+DataHub holds.
 
-## Lösung
-Ein Guard, der schädliche Änderungen BLOCKIERT statt sie zu melden. 
-1. **DETECT**: Schema-Änderung an einem Dataset erkennen.
-2. **TRACE**: DataHub-Lineage bis zu den abhängigen ML-Modellen verfolgen.
-3. **ASSESS**: Invarianten deterministisch prüfen (fehlt eine Spalte? Typwechsel?).
-4. **BLOCK**: Bei kritischen Fehlern die Änderung ablehnen, in DataHub als deprecated/assertion markieren und Impact-Analyse liefern.
-5. **GATE**: Human-in-the-Loop Freigabe (UI via Stitch) mit Append-Only Audit Logging in DataHub.
+## What it actually does
 
-## Architektur
-- **Keine LLM-Entscheidungen**: Guards sind Code, keine Prompts.
-- **Append-Only Protokolle**: Wer, wann, was, warum — wird nach DataHub zurückgeschrieben.
-- **Klartext**: Jede Blockade liefert einen verständlichen Report.
+1. **The pull request:** a data engineer drops the legacy `email` column from
+   `fiction-retail.main.customers`.
+2. **The webhook:** the CI/CD pipeline posts the schema diff to the agent.
+3. **Lineage traversal:** the agent walks DataHub's lineage graph downstream,
+   breadth-first, up to 4 hops. Tables are rarely wired straight to models; the
+   real path is
+
+   ```
+   dataset  --Consumes-->  dataJob (training run)  --TrainedBy-->  mlModel
+   ```
+
+   so a single-hop lookup finds nothing. It reports models reached in ≤2 hops as
+   *training directly on this table*, and anything further as *indirect*, because
+   the blast radius genuinely differs.
+4. **Semantic lookup:** it reads the glossary terms attached to the *removed
+   column* (`EditableSchemaMetadata`), kept strictly separate from table-level
+   terms — a term on the table says nothing about the column.
+5. **Decision:** breaking + downstream models ⇒ **BLOCKED**. The agent writes a
+   `MLGuardBlocked` tag and a failed schema Assertion back into DataHub, and
+   proposes a deprecation patch instead of the drop.
+
+The reasoning is **deterministic**, not an LLM. Schema comparison and graph
+traversal are exact operations; a model that guesses at them adds risk without
+adding information. The graph is the only source of truth, so if DataHub is
+unreachable the agent returns **503 and refuses to rule** rather than emitting a
+false "safe".
+
+### Try breaking it
+
+That is the point of the demo. In DataHub (http://localhost:9002), remove the
+`PII` glossary term from `customers.email` and trigger the webhook again — the
+governance paragraph disappears from the agent's report. Delete the ML models
+and it stops blocking entirely and returns `ALLOWED`. Nothing about the verdict
+is hardcoded.
 
 ## Setup
-*(Wird nach Tag 1 ergänzt)*
+
+### Prerequisites
+- Python 3.11+, Node.js, Docker Desktop
+
+### 1. Start DataHub
+```bash
+python -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+datahub docker quickstart
+```
+DataHub comes up at http://localhost:9002 (`datahub` / `datahub`).
+
+### 2. Start the agent
+```bash
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+```
+
+### 3. Start the control center
+```bash
+cd frontend && npm install && npm run dev -- --port 5175
+```
+
+### 4. Seed the graph
+Run the buttons in the Control Center header in order, or from the repo root:
+
+```bash
+datahub ingest -c fiction-retail/ingest.yaml   # schema for 10 tables
+python fiction-retail/add_metadata.py          # descriptions + tags
+python fiction-retail/add_lineage.py           # table-to-table lineage
+python fiction-retail/add_ml_models.py         # training jobs + ML models
+python add_pii_term.py                         # PII term on customers.email
+```
+
+All paths are relative to the repository root — the ingest recipe resolves its
+SQLite path from the working directory.
+
+Then press **6. Trigger PR Webhook**.
+
+## Expected results
+
+| Change | Verdict |
+|---|---|
+| Drop `email` from `customers` | `BLOCKED` — `customer_ltv_model` direct, `demand_forecast_model` indirect |
+| Add a column to `customers` | `ALLOWED` — non-breaking |
+| Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
+| DataHub down | `503` — refuses to rule |
+
+## Architecture
+
+- **Agent API:** FastAPI + DataHub Python SDK (`DataHubGraph.scroll_lineage`,
+  `get_aspect`, `DatahubRestEmitter`)
+- **Control Center:** React + Vite. Renders the agent's live response — the panel
+  has no hardcoded verdict, model list, or report text.
+- **Catalog:** DataHub (Docker quickstart), v1.7.0
+
+### Honest scope
+
+- The **GitHub panel is a simulation**. The agent produces a real review comment
+  and SQL patch, but nothing is posted to github.com; there is no App
+  installation. Wiring it to a real `check_run` is the obvious next step.
+- The **dataset is synthetic** (`fiction-retail`, 10 tables) and the training
+  jobs are registered metadata, not running pipelines.
+- Everything read from and written to DataHub is real.
+
+## 3D pitch demo
+
+`http://localhost:5175/demo` — a React Three Fiber visualisation contrasting a
+context-blind agent with one that reads the graph.
+
+## License
+
+Apache 2.0

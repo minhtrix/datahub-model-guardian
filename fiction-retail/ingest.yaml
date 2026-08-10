@@ -1,6 +1,10 @@
 # DataHub ingestion recipe for fiction-retail.db
 #
-# Usage: datahub ingest -c ingest.yaml
+# Usage (run from the repository root):
+#   datahub ingest -c fiction-retail/ingest.yaml
+#
+# connect_uri below is resolved relative to the working directory, so the
+# repository root is the only supported place to run this from.
 #
 # Creates: fiction-retail platform instance in DataHub
 # Schema: 10 flat tables — customers, orders, order_items, products,
@@ -10,7 +14,7 @@
 source:
   type: sqlalchemy
   config:
-    connect_uri: "sqlite:///fiction-retail.db"
+    connect_uri: "sqlite:///fiction-retail/fiction-retail.db"
     platform: sqlite
     platform_instance: fiction-retail
     include_tables: true

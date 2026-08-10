@@ -1,0 +1,15 @@
+# DataHub Model Guardian — backend dependencies
+#
+#   python -m venv .venv
+#   .venv/Scripts/activate        (Windows)
+#   source .venv/bin/activate     (macOS / Linux)
+#   pip install -r requirements.txt
+
+# DataHub SDK + the extras needed to ingest the SQLite demo dataset
+# and to talk to the GMS REST API.
+acryl-datahub[sqlalchemy,datahub-rest]==1.6.0.17
+
+# Model Guardian Agent API
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
+pydantic==2.13.4

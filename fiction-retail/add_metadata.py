@@ -137,7 +137,7 @@ def create_tags(emitter):
             entityUrn=f"urn:li:tag:{name}",
             aspect=TagPropertiesClass(name=name, description=info["description"]),
         ))
-        print(f"    ✓ Created tag: {name}")
+        print(f"    OK Created tag: {name}")
 
 
 def attach_tags(emitter, urn_map):
@@ -155,7 +155,7 @@ def attach_tags(emitter, urn_map):
             aspect=GlobalTagsClass(tags=[TagAssociationClass(tag=u) for u in tag_urns]),
         ))
         names = [u.split(":")[-1] for u in tag_urns]
-        print(f"    ✓ {table} ← tags: {', '.join(names)}")
+        print(f"    OK {table} <- tags: {', '.join(names)}")
         count += 1
     return count
 
@@ -170,7 +170,7 @@ def create_glossary(emitter):
                 termSource="INTERNAL",
             ),
         ))
-        print(f"    ✓ Created term: {info['name']}")
+        print(f"    OK Created term: {info['name']}")
 
 
 def attach_glossary(emitter, urn_map):
@@ -192,7 +192,7 @@ def attach_glossary(emitter, urn_map):
             ),
         ))
         names = [u.split(":")[-1] for u in term_urns]
-        print(f"    ✓ {table} ← terms: {', '.join(names)}")
+        print(f"    OK {table} <- terms: {', '.join(names)}")
         count += 1
     return count
 

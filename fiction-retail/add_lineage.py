@@ -96,7 +96,7 @@ def emit_lineage(emitter, urn_map, dry_run=False):
                 ]
             ),
         ))
-        print(f"    ✓ {downstream} ← {', '.join(upstream_names)}")
+        print(f"    OK {downstream} <- {', '.join(upstream_names)}")
         count += 1
 
     return count
@@ -137,12 +137,12 @@ def main():
     if dry_run:
         print(f"DRY RUN — {count} lineage edges would be created")
     else:
-        print(f"✅ Lineage added: {count} relationships")
-        print(f"   customers → orders → order_items")
-        print(f"   products  → order_items, inventory, returns")
-        print(f"   suppliers → products")
-        print(f"   warehouses → inventory, shipments")
-        print(f"   promotions → orders")
+        print(f"OK Lineage added: {count} relationships")
+        print(f"   customers -> orders -> order_items")
+        print(f"   products  -> order_items, inventory, returns")
+        print(f"   suppliers -> products")
+        print(f"   warehouses -> inventory, shipments")
+        print(f"   promotions -> orders")
     print(f"{'='*50}")
 
 

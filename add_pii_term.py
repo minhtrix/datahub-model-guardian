@@ -4,6 +4,7 @@ from datahub.emitter.mcp import MetadataChangeProposalWrapper
 from datahub.metadata.schema_classes import (
     GlossaryTermInfoClass,
     GlossaryTermsClass,
+    GlossaryTermAssociationClass,
     AuditStampClass,
     EditableSchemaMetadataClass,
     EditableSchemaFieldInfoClass
@@ -30,28 +31,36 @@ def add_pii_term():
     log.info(f"Created Glossary Term: {term_urn}")
     
     # 2. Attach the term to the email column of fiction-retail.customers
-    dataset_urn = "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.customers,PROD)"
+    # Must match the URN the sqlalchemy ingestion source emits
+    # (<platform_instance>.<schema>.<table>), otherwise the term lands on a
+    # phantom entity that has no schema and no lineage.
+    dataset_urn = "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)"
     
-    # We must patch the schema field. The cleanest way is using EditableSchemaMetadata
-    # Wait, using EditableSchemaMetadata replaces all manual edits. Let's just create one for email.
-    field_info = EditableSchemaFieldInfoClass(
-        fieldPath="email",
-        description="Customer email address",
-        globalTags=None,
-        glossaryTerms=GlossaryTermsClass(
-            terms=[
-                "urn:li:glossaryTerm:PII"
-            ],
-            auditStamp=AuditStampClass(time=int(time.time() * 1000), actor="urn:li:corpuser:datahub")
-        )
+    # We must provide the required AuditStamp
+    now = int(time.time() * 1000)
+    stamp = AuditStampClass(time=now, actor="urn:li:corpuser:datahub")
+
+    # Create the editable schema metadata aspect
+    schema_metadata = EditableSchemaMetadataClass(
+        created=stamp,
+        lastModified=AuditStampClass(time=0, actor="urn:li:corpuser:unknown"),
+        editableSchemaFieldInfo=[
+            EditableSchemaFieldInfoClass(
+                fieldPath="email",
+                description="Customer email address",
+                glossaryTerms=GlossaryTermsClass(
+                    terms=[
+                        GlossaryTermAssociationClass(urn=term_urn)
+                    ],
+                    auditStamp=stamp
+                )
+            )
+        ]
     )
     
     schema_metadata_mcp = MetadataChangeProposalWrapper(
         entityUrn=dataset_urn,
-        aspect=EditableSchemaMetadataClass(
-            editableSchemaFieldInfo=[field_info],
-            created=AuditStampClass(time=int(time.time() * 1000), actor="urn:li:corpuser:datahub")
-        )
+        aspect=schema_metadata
     )
     
     emitter.emit(schema_metadata_mcp)
