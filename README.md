@@ -29,8 +29,9 @@ DataHub holds.
    column* (`EditableSchemaMetadata`), kept strictly separate from table-level
    terms — a term on the table says nothing about the column.
 5. **Decision:** breaking + downstream models ⇒ **BLOCKED**. The agent writes a
-   `MLGuardBlocked` tag and a failed schema Assertion back into DataHub, and
-   proposes a deprecation patch instead of the drop.
+   `MLGuardBlocked` tag back onto the dataset and raises a schema Assertion with
+   a FAILURE run event, so the block is visible in DataHub's own Validation tab
+   and not just in this UI. It proposes a deprecation patch instead of the drop.
 
 The reasoning is **deterministic**, not an LLM. Schema comparison and graph
 traversal are exact operations; a model that guesses at them adds risk without
@@ -101,7 +102,7 @@ Then press **6. Trigger PR Webhook**.
 python -m pytest tests/ -q
 ```
 
-18 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+19 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
 keeping column-level glossary terms separate from table-level ones.

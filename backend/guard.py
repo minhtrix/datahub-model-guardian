@@ -1,4 +1,6 @@
+import hashlib
 import logging
+import time
 from typing import List, Dict, Any, Optional
 from datahub.ingestion.graph.client import DataHubGraph, DataHubGraphConfig
 from datahub.ingestion.graph.openapi import LineageDirection
@@ -14,6 +16,7 @@ from datahub.metadata.schema_classes import (
     AssertionResultClass,
     AssertionResultTypeClass,
     AssertionRunEventClass,
+    AssertionRunStatusClass,
     AuditStampClass
 )
 import datahub.emitter.mce_builder as builder
@@ -242,6 +245,18 @@ class AgentReasoner:
             "dataset_terms": sorted(set(dataset_terms)),
         }
 
+def schema_guard_assertion_urn(dataset_urn: str) -> str:
+    """Stable assertion URN for the schema guard on `dataset_urn`.
+
+    The dataset URN cannot be embedded directly: it contains ':', '(' and ','
+    which are reserved in an assertion id, so GMS accepted the write but the
+    entity was never addressable. Hashing keeps the id both legal and stable,
+    so repeated blocks update one assertion instead of scattering new ones.
+    """
+    digest = hashlib.sha1(dataset_urn.encode("utf-8")).hexdigest()[:16]
+    return builder.make_assertion_urn(f"schema-guard-{digest}")
+
+
 def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str], ml_models: list,
                  missing_columns: list, direct_models: Optional[list] = None):
     """
@@ -263,10 +278,9 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
     )
     guardian.emitter.emit(mcp_tag)
     
-    # 2. Append-Only log via Assertion (We emit a failed assertion)
-    assertion_urn = builder.make_assertion_urn(dataset_urn + "-schema-guard")
-    
-    # Define the assertion with AI enriched description
+    # 2. Append-only log via a failed schema Assertion.
+    assertion_urn = schema_guard_assertion_urn(dataset_urn)
+
     assertion_info = AssertionInfoClass(
         type=AssertionTypeClass.DATA_SCHEMA,
         description="[Agent Report] " + agent_analysis['ai_report'] + " | Violations: " + " | ".join(violations),
@@ -277,8 +291,29 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
         }
     )
     guardian.emitter.emit(MetadataChangeProposalWrapper(entityUrn=assertion_urn, aspect=assertion_info))
-    
-    log.info(f"Block action recorded in DataHub for {dataset_urn}")
+
+    # AssertionInfo only declares that the check exists. Without a run event
+    # carrying a FAILURE result there is nothing for DataHub to show as failed.
+    now_ms = int(time.time() * 1000)
+    guardian.emitter.emit(
+        MetadataChangeProposalWrapper(
+            entityUrn=assertion_urn,
+            aspect=AssertionRunEventClass(
+                timestampMillis=now_ms,
+                runId=f"model-guardian-{now_ms}",
+                assertionUrn=assertion_urn,
+                asserteeUrn=dataset_urn,
+                status=AssertionRunStatusClass.COMPLETE,
+                result=AssertionResultClass(
+                    type=AssertionResultTypeClass.FAILURE,
+                    actualAggValue=None,
+                    nativeResults={"violations": " | ".join(violations)},
+                ),
+            ),
+        )
+    )
+
+    log.info(f"Block action recorded in DataHub for {dataset_urn} as {assertion_urn}")
     
     # Return the report for the Human in the Loop (Gate)
     return {

@@ -12,7 +12,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.guard import AgentReasoner, LineageUnavailable, ModelGuardian
+from backend.guard import (
+    AgentReasoner,
+    LineageUnavailable,
+    ModelGuardian,
+    schema_guard_assertion_urn,
+)
 
 CUSTOMERS = "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)"
 ORDERS = "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.orders,PROD)"
@@ -203,6 +208,19 @@ def test_sql_patch_uses_the_table_name_not_the_urn_path():
     out = AgentReasoner.analyze_impact(TermGraph(), CUSTOMERS, ["email"], [LTV_MODEL], [LTV_MODEL])
     assert "ALTER TABLE customers" in out["sql_patch"]
     assert "fiction-retail" not in out["sql_patch"]
+
+
+# --- write-back ---------------------------------------------------------------
+
+def test_assertion_urn_is_legal_and_stable():
+    """Embedding the dataset URN produced an id with reserved characters, so
+    GMS accepted the write but the assertion was never addressable."""
+    from datahub.metadata.urns import AssertionUrn
+
+    urn = schema_guard_assertion_urn(CUSTOMERS)
+    AssertionUrn.from_string(urn)  # raises if the id is malformed
+    assert urn == schema_guard_assertion_urn(CUSTOMERS)
+    assert urn != schema_guard_assertion_urn(ORDERS)
 
 
 def test_report_survives_a_metadata_lookup_failure():
