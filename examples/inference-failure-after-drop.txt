@@ -1,0 +1,8 @@
+
+INFERENCE FAILED
+  MissingSourceColumn: feature 'email_domain' is computed as SPLIT(email, '@')[1] from customers.email, which is not present
+
+  The batch produced no predictions. Every downstream consumer of
+  customer_ltv_model gets stale scores until this is fixed.
+Loaded customer_ltv_model.joblib
+Simulating schema change: customers without email

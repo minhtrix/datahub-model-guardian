@@ -192,6 +192,12 @@ feature, its transform, and the model that trains on it.
 When DataHub is unreachable the tools return an error that explicitly says to
 treat the result as *unknown*, never as safe.
 
+## Example outputs
+
+Captured from a running instance, in [`examples/`](examples/): blocked and
+allowed verdicts, MCP tool responses, the model's measured metrics, and the
+batch job failing after the change is merged.
+
 ## Tests
 
 ```bash

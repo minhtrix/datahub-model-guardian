@@ -1,0 +1,29 @@
+{
+  "verdict": "BLOCKED",
+  "dataset": "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)",
+  "violations": [
+    "CRITICAL: Column 'email' was removed but is required by downstream ML models."
+  ],
+  "removed_columns": [
+    "email"
+  ],
+  "confirmed_models": [
+    "customer_ltv_model"
+  ],
+  "other_downstream_models": [],
+  "destroyed_features": [
+    {
+      "source_column": "email",
+      "feature": "email_domain",
+      "transform": "SPLIT(email, '@')[1]"
+    }
+  ],
+  "glossary_terms_on_removed_columns": {
+    "email": [
+      "PII"
+    ]
+  },
+  "explanation": "Agent Analysis [LIVE DATA]: Column(s) 'email' removed from fiction-retail.main.customers. Glossary terms on the removed column(s): 'email' -> PII. This column is classified PII, which makes it an identity attribute: dropping it breaks identity joins and triggers a governance review, not just a schema migration. Fine-grained lineage shows 1 feature(s) computed from the removed column(s): email_domain (SPLIT(email, '@')[1]). These stop being computable. Measured permutation importance: email_domain -0.0018. None of these features carry measurable signal, so accuracy would not suffer - but the training job reads the column directly and will fail outright. Drop the feature from the pipeline in the same change and this becomes safe. Models consuming those features: customer_ltv_model. This is confirmed by column-level lineage, not inferred from table proximity. Table-level terms (context only): customer_segment.",
+  "recommended_fix": "Instead of dropping 'email', deprecate it first to allow the ML team to migrate.",
+  "suggested_sql": "ALTER TABLE customers\n  ADD COLUMN email VARCHAR(255) /* RESTORED BY AGENT */;\nCOMMENT ON COLUMN customers.email IS 'DEPRECATED: pending ML migration';"
+}

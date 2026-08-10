@@ -1,0 +1,1 @@
+{"status":"ALLOWED","dataset":"urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)","reason":"Schema changes are non-breaking for downstream ML.","impacted_model_names":["customer_ltv_model"]}

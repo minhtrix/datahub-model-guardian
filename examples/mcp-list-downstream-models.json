@@ -1,0 +1,11 @@
+{
+  "dataset": "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)",
+  "count": 1,
+  "models": [
+    {
+      "name": "customer_ltv_model",
+      "urn": "urn:li:mlModel:(urn:li:dataPlatform:mlflow,customer_ltv_model,PROD)",
+      "hops": 3
+    }
+  ]
+}
