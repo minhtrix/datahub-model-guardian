@@ -5,6 +5,17 @@ const API = 'http://localhost:8000'
 const DATASET_URN =
   'urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)'
 
+// The commit this demo rules on. Sending these makes the verdict land on the
+// real pull request as a commit status, so the button press and the blocked
+// merge button are one causal chain rather than two things that look related.
+// Leave PR_REPO empty to run the agent without touching GitHub.
+const PR_REPO = import.meta.env.VITE_PR_REPO ?? 'minhtrix/datahub-model-guardian'
+const PR_COMMIT_SHA =
+  import.meta.env.VITE_PR_SHA ?? '3036199265c9f65364b14839ffd7e0052ca38491'
+
+const githubTarget = () =>
+  PR_REPO ? { repo: PR_REPO, commit_sha: PR_COMMIT_SHA } : {}
+
 // The pull request the demo simulates: dataeng drops the legacy `email` column.
 const PR_OLD_FIELDS = [
   { name: 'customer_id', type: 'VARCHAR' },
@@ -102,6 +113,7 @@ export default function Dashboard() {
           old_fields: PR_OLD_FIELDS,
           new_fields: PR_NEW_FIELDS,
           actor: 'dataeng-alice',
+          ...githubTarget(),
         }),
       })
       const data = await res.json()
@@ -128,6 +140,7 @@ export default function Dashboard() {
           dataset_urn: report?.dataset ?? DATASET_URN,
           approver: 'admin_user',
           reason: 'Manual override via Control Room',
+          ...githubTarget(),
         }),
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
