@@ -2,6 +2,12 @@
 """
 Add metadata (tags, glossary terms, ownership) to the fiction-retail dataset in DataHub.
 
+PROVENANCE: not our work. This ships with the dataset at
+https://github.com/datahub-project/static-assets/tree/main/datasets/fiction-retail
+and is reproduced here unchanged except that the console output uses ASCII
+("OK", "<-") instead of "✓" and "←", which crash on Windows when stdout is a
+pipe under the cp1252 locale.
+
 Run AFTER ingestion + lineage:
     datahub ingest -c ingest.yaml
     python add_lineage.py

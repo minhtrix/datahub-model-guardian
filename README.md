@@ -227,6 +227,32 @@ instead of overwriting them, the MCP tool contract, and the GitHub gate
 `http://localhost:5175/demo` — a React Three Fiber visualisation contrasting a
 context-blind agent with one that reads the graph.
 
+## Attribution — what is ours and what is not
+
+The demo data and its two seeding scripts come from DataHub's own sample dataset
+and are **not** our work:
+
+| Not ours | Source |
+|---|---|
+| `fiction-retail/fiction-retail.db` (10 tables, ~680k rows) | [datahub-project/static-assets](https://github.com/datahub-project/static-assets/tree/main/datasets/fiction-retail) — originally [Kaggle, CC0](https://www.kaggle.com/datasets/nasalakshay/fiction-retail-e-commerce-dataset) |
+| `fiction-retail/add_lineage.py` | same, reproduced with ASCII console output |
+| `fiction-retail/add_metadata.py` | same, reproduced with ASCII console output |
+| `fiction-retail/ingest.yaml` | same, with the SQLite path fixed for repo-root execution |
+
+Everything the agent itself does is ours:
+
+- `backend/guard.py` — lineage traversal, column-level impact resolution, schema
+  invariants, the agent report, DataHub write-back
+- `backend/app.py` — the CI/CD webhook and human-in-the-loop gate
+- `backend/mcp_server.py` — the MCP tool surface
+- `backend/github_gate.py` — the blocking commit status / check run
+- `fiction-retail/add_ml_models.py` — feature tables with fine-grained lineage,
+  training jobs, ML models. The upstream dataset has no ML layer at all; without
+  this there is nothing downstream for a guard to protect.
+- `add_pii_term.py` — the column-level PII glossary term
+- `frontend/` — the Control Center
+- `tests/` — 39 tests
+
 ## License
 
 Apache 2.0
