@@ -167,8 +167,7 @@ class ScriptRunRequest(BaseModel):
 @app.post("/api/run-script")
 def run_script(request: ScriptRunRequest):
     allowed_scripts = [
-        "add_pii_term.py", 
-        "seed_data.py", 
+        "add_pii_term.py",
         "fiction-retail/add_lineage.py",
         "fiction-retail/add_metadata.py",
         "fiction-retail/add_ml_models.py",
