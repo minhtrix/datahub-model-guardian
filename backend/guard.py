@@ -245,6 +245,55 @@ class AgentReasoner:
             "dataset_terms": sorted(set(dataset_terms)),
         }
 
+def merge_tags(guardian: "ModelGuardian", entity_urn: str, add=(), remove=()) -> List[str]:
+    """Add/remove tags without discarding the ones already there.
+
+    globalTags is a replace-style aspect: emitting it with a single tag drops
+    every other tag on the entity. Writing `MLGuardBlocked` this way silently
+    deleted the `pii` classification that add_metadata.py had set — the guard
+    was destroying the very governance metadata it exists to protect.
+    """
+    existing: List[str] = []
+    try:
+        current = guardian.graph.get_aspect(entity_urn=entity_urn, aspect_type=GlobalTagsClass)
+        if current and getattr(current, "tags", None):
+            existing = [t.tag for t in current.tags]
+    except Exception as e:
+        log.warning(f"Could not read existing tags on {entity_urn}: {e}")
+
+    merged = [t for t in existing if t not in set(remove)]
+    for t in add:
+        if t not in merged:
+            merged.append(t)
+
+    guardian.emitter.emit(
+        MetadataChangeProposalWrapper(
+            entityUrn=entity_urn,
+            aspect=GlobalTagsClass(tags=[TagAssociationClass(tag=t) for t in merged]),
+        )
+    )
+    return merged
+
+
+def emit_assertion_result(guardian: "ModelGuardian", assertion_urn: str, dataset_urn: str,
+                          result_type: str, note: str) -> None:
+    """Append a run event so DataHub's Validation tab reflects the current state."""
+    now_ms = int(time.time() * 1000)
+    guardian.emitter.emit(
+        MetadataChangeProposalWrapper(
+            entityUrn=assertion_urn,
+            aspect=AssertionRunEventClass(
+                timestampMillis=now_ms,
+                runId=f"model-guardian-{now_ms}",
+                assertionUrn=assertion_urn,
+                asserteeUrn=dataset_urn,
+                status=AssertionRunStatusClass.COMPLETE,
+                result=AssertionResultClass(type=result_type, nativeResults={"note": note}),
+            ),
+        )
+    )
+
+
 def schema_guard_assertion_urn(dataset_urn: str) -> str:
     """Stable assertion URN for the schema guard on `dataset_urn`.
 
@@ -270,14 +319,13 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
     )
     
     # 1. Apply a Tag to visually mark it as BLOCKED
-    tag_urn = "urn:li:tag:MLGuardBlocked"
-    tag_association = TagAssociationClass(tag=tag_urn)
-    mcp_tag = MetadataChangeProposalWrapper(
-        entityUrn=dataset_urn,
-        aspect=GlobalTagsClass(tags=[tag_association]),
+    merge_tags(
+        guardian,
+        dataset_urn,
+        add=["urn:li:tag:MLGuardBlocked"],
+        remove=["urn:li:tag:MLGuardApproved"],
     )
-    guardian.emitter.emit(mcp_tag)
-    
+
     # 2. Append-only log via a failed schema Assertion.
     assertion_urn = schema_guard_assertion_urn(dataset_urn)
 

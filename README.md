@@ -102,10 +102,11 @@ Then press **6. Trigger PR Webhook**.
 python -m pytest tests/ -q
 ```
 
-19 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+22 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
-keeping column-level glossary terms separate from table-level ones.
+keeping column-level glossary terms separate from table-level ones, and merging
+tags instead of overwriting them.
 
 ## Architecture
 

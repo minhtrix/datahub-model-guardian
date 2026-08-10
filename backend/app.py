@@ -1,7 +1,14 @@
 from fastapi import FastAPI, HTTPException, Body
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
-from .guard import ModelGuardian, LineageUnavailable
+from .guard import (
+    ModelGuardian,
+    LineageUnavailable,
+    merge_tags,
+    emit_assertion_result,
+    schema_guard_assertion_urn,
+)
+from datahub.metadata.schema_classes import AssertionResultTypeClass
 import logging
 import subprocess
 import os
@@ -91,18 +98,34 @@ def approve_change(request: ApprovalRequest):
     """
     log.info(f"Human override triggered by {request.approver} for {request.dataset_urn}. Reason: {request.reason}")
     
-    # Append-only Log to DataHub: Remove the Block Tag and add a Note/Assertion Success
-    # 1. Remove "MLGuardBlocked" tag (simulated here by adding "MLGuardApproved" instead)
-    from datahub.metadata.schema_classes import TagAssociationClass, GlobalTagsClass
-    from datahub.emitter.mcp import MetadataChangeProposalWrapper
-    
-    mcp_tag = MetadataChangeProposalWrapper(
-        entityUrn=request.dataset_urn,
-        aspect=GlobalTagsClass(tags=[TagAssociationClass(tag="urn:li:tag:MLGuardApproved")]),
+    guardian = get_guardian()
+
+    # Swap the block tag for the approval, leaving every other tag intact.
+    tags = merge_tags(
+        guardian,
+        request.dataset_urn,
+        add=["urn:li:tag:MLGuardApproved"],
+        remove=["urn:li:tag:MLGuardBlocked"],
     )
-    get_guardian().emitter.emit(mcp_tag)
-    
-    return {"status": "APPROVED", "dataset": request.dataset_urn, "actor": request.approver}
+
+    # Close out the assertion too. Without this the Validation tab stays red
+    # forever and the human decision is invisible to anyone reading DataHub.
+    assertion_urn = schema_guard_assertion_urn(request.dataset_urn)
+    emit_assertion_result(
+        guardian,
+        assertion_urn,
+        request.dataset_urn,
+        AssertionResultTypeClass.SUCCESS,
+        f"Overridden by {request.approver}: {request.reason}",
+    )
+
+    return {
+        "status": "APPROVED",
+        "dataset": request.dataset_urn,
+        "actor": request.approver,
+        "tags": tags,
+        "assertion": assertion_urn,
+    }
 
 class ScriptRunRequest(BaseModel):
     script_name: str
@@ -132,12 +155,21 @@ def run_script(request: ScriptRunRequest):
         else:
             cmd = [sys.executable, request.script_name] + request.args
 
+        # The seed scripts print check marks and arrows. When their stdout is a
+        # pipe rather than a console, Python picks the legacy locale encoding
+        # (cp1252 on Windows) and the child dies on UnicodeEncodeError before it
+        # does any real work. Force UTF-8 on both ends.
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
         result = subprocess.run(
-            cmd, 
-            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
-            capture_output=True, 
+            cmd,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            capture_output=True,
             text=True,
-            check=True
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=True,
         )
         return {"status": "SUCCESS", "output": result.stdout}
     except subprocess.CalledProcessError as e:

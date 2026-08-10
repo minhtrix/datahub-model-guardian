@@ -212,6 +212,61 @@ def test_sql_patch_uses_the_table_name_not_the_urn_path():
 
 # --- write-back ---------------------------------------------------------------
 
+class RecordingEmitter:
+    def __init__(self):
+        self.emitted = []
+
+    def emit(self, mcp):
+        self.emitted.append(mcp)
+
+
+class TagGraph:
+    def __init__(self, tags):
+        self._tags = tags
+
+    def get_aspect(self, entity_urn, aspect_type):
+        from datahub.metadata.schema_classes import GlobalTagsClass, TagAssociationClass
+
+        if aspect_type.__name__ != "GlobalTagsClass":
+            return None
+        return GlobalTagsClass(tags=[TagAssociationClass(tag=t) for t in self._tags])
+
+
+def test_blocking_preserves_existing_tags():
+    """globalTags is replace-style: writing MLGuardBlocked on its own deleted
+    the pii classification the guard is supposed to defend."""
+    from backend.guard import merge_tags
+
+    g = ModelGuardian(graph=TagGraph(["urn:li:tag:pii"]), emitter=RecordingEmitter())
+    merged = merge_tags(g, CUSTOMERS, add=["urn:li:tag:MLGuardBlocked"])
+    assert merged == ["urn:li:tag:pii", "urn:li:tag:MLGuardBlocked"]
+
+
+def test_approval_swaps_the_block_tag_and_keeps_the_rest():
+    from backend.guard import merge_tags
+
+    g = ModelGuardian(
+        graph=TagGraph(["urn:li:tag:pii", "urn:li:tag:MLGuardBlocked"]),
+        emitter=RecordingEmitter(),
+    )
+    merged = merge_tags(
+        g, CUSTOMERS,
+        add=["urn:li:tag:MLGuardApproved"],
+        remove=["urn:li:tag:MLGuardBlocked"],
+    )
+    assert merged == ["urn:li:tag:pii", "urn:li:tag:MLGuardApproved"]
+
+
+def test_merge_tags_is_idempotent():
+    from backend.guard import merge_tags
+
+    g = ModelGuardian(graph=TagGraph(["urn:li:tag:MLGuardBlocked"]), emitter=RecordingEmitter())
+    assert merge_tags(g, CUSTOMERS, add=["urn:li:tag:MLGuardBlocked"]) == [
+        "urn:li:tag:MLGuardBlocked"
+    ]
+
+
+
 def test_assertion_urn_is_legal_and_stable():
     """Embedding the dataset URN produced an id with reserved characters, so
     GMS accepted the write but the assertion was never addressable."""
