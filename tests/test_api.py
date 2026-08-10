@@ -1,8 +1,8 @@
 """API-level tests for the webhook contract.
 
-The guardian is replaced with a stub, so these assert the HTTP behaviour a CI/CD
-pipeline would depend on — in particular that an unreachable graph is an error
-and never a quiet approval.
+The decision logic itself is covered in test_guard.py; these assert what the
+HTTP layer does with a verdict — in particular that an unreachable graph is an
+error and never a quiet approval, and that only a block is written back.
 """
 
 import sys
@@ -17,7 +17,6 @@ from backend import app as app_module
 from backend.guard import LineageUnavailable
 
 CUSTOMERS = "urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)"
-LTV_MODEL = "urn:li:mlModel:(urn:li:dataPlatform:mlflow,customer_ltv_model,PROD)"
 
 DROP_EMAIL = {
     "dataset_urn": CUSTOMERS,
@@ -28,42 +27,19 @@ DROP_EMAIL = {
 
 
 class StubGuardian:
-    def __init__(self, depths=None, fail=False, features=None):
-        self.depths = depths if depths is not None else {LTV_MODEL: 2}
+    def __init__(self, verdict=None, fail=False):
+        self.verdict = verdict or {"status": "BLOCKED", "dataset": CUSTOMERS, "violations": ["x"]}
         self.fail = fail
-        self.features = features or []
-        self.blocked = False
-        self.direct_passed = None
+        self.recorded = None
 
-    def walk_downstream(self, dataset_urn):
+    def evaluate_schema_change(self, dataset_urn, old_fields, new_fields):
         if self.fail:
             raise LineageUnavailable("connection refused")
-        return dict(self.depths)
+        return self.verdict
 
-    def direct_ml_models(self, depths):
-        return [u for u, d in depths.items() if d <= 2]
-
-    def resolve_impacted_features(self, dataset_urn, removed_columns, downstream):
-        return self.features
-
-    def models_trained_on_features(self, impacted_features):
-        return [f["model"] for f in impacted_features if "model" in f]
-
-    def assess_impact(self, old_fields, new_fields, models):
-        old = {f["name"] for f in old_fields}
-        new = {f["name"] for f in new_fields}
-        missing = sorted(old - new)
-        return ([f"CRITICAL: {c} removed" for c in missing], missing)
-
-    def block_change(self, dataset_urn, violations, models, missing, direct=None, features=None):
-        self.blocked = True
-        self.direct_passed = direct
-        return {
-            "status": "BLOCKED",
-            "dataset": dataset_urn,
-            "violations": violations,
-            "impacted_features": features or [],
-        }
+    def record_block(self, report):
+        self.recorded = report
+        return {**report, "assertion": "urn:li:assertion:stub"}
 
 
 @pytest.fixture
@@ -75,53 +51,28 @@ def client(monkeypatch):
     return install
 
 
-def test_breaking_change_is_blocked(client):
-    c = client(StubGuardian())
-    r = c.post("/webhook/schema-change", json=DROP_EMAIL)
+def test_breaking_change_is_blocked_and_recorded(client):
+    g = StubGuardian()
+    r = client(g).post("/webhook/schema-change", json=DROP_EMAIL)
     assert r.status_code == 200
     assert r.json()["status"] == "BLOCKED"
+    assert g.recorded is not None, "a block must be written back to DataHub"
 
 
 def test_unreachable_graph_returns_503_not_allowed(client):
-    c = client(StubGuardian(fail=True))
-    r = c.post("/webhook/schema-change", json=DROP_EMAIL)
+    r = client(StubGuardian(fail=True)).post("/webhook/schema-change", json=DROP_EMAIL)
     assert r.status_code == 503
     assert "ALLOWED" not in r.text
 
 
-def test_no_downstream_models_is_allowed(client):
-    c = client(StubGuardian(depths={}))
-    r = c.post("/webhook/schema-change", json=DROP_EMAIL)
+def test_allowed_change_is_not_written_back(client):
+    """Nothing should be stamped on a dataset the guard did not block."""
+    g = StubGuardian(verdict={"status": "ALLOWED", "dataset": CUSTOMERS, "reason": "no models"})
+    r = client(g).post("/webhook/schema-change", json=DROP_EMAIL)
     assert r.json()["status"] == "ALLOWED"
-
-
-def test_non_breaking_change_is_allowed(client):
-    c = client(StubGuardian())
-    payload = dict(DROP_EMAIL, new_fields=DROP_EMAIL["old_fields"])
-    r = c.post("/webhook/schema-change", json=payload)
-    assert r.json()["status"] == "ALLOWED"
-
-
-def test_column_level_evidence_overrides_hop_distance(client):
-    """A model four hops out via a feature table is still confirmed affected if
-    fine-grained lineage links it to the dropped column."""
-    guardian = StubGuardian(
-        depths={LTV_MODEL: 4},
-        features=[{
-            "source_column": "email",
-            "feature": "email_domain",
-            "feature_dataset_urn": "urn:li:dataset:(urn:li:dataPlatform:feast,f,PROD)",
-            "transform": "SPLIT(email,'@')[1]",
-            "model": LTV_MODEL,
-        }],
-    )
-    c = client(guardian)
-    r = c.post("/webhook/schema-change", json=DROP_EMAIL)
-    assert r.json()["status"] == "BLOCKED"
-    assert guardian.direct_passed == [LTV_MODEL]
+    assert g.recorded is None
 
 
 def test_unlisted_script_is_rejected(client):
-    c = client(StubGuardian())
-    r = c.post("/api/run-script", json={"script_name": "rm", "args": ["-rf", "/"]})
+    r = client(StubGuardian()).post("/api/run-script", json={"script_name": "rm", "args": ["-rf", "/"]})
     assert r.status_code == 400

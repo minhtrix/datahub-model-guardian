@@ -210,6 +210,97 @@ def test_sql_patch_uses_the_table_name_not_the_urn_path():
     assert "fiction-retail" not in out["sql_patch"]
 
 
+# --- end-to-end verdict -------------------------------------------------------
+
+class FullGraph(FakeGraph):
+    """Lineage plus the aspects analyze_impact and feature resolution read."""
+
+    def __init__(self, fine_grained=None, **kw):
+        super().__init__(**kw)
+        self.fine_grained = fine_grained or []
+
+    def get_aspect(self, entity_urn, aspect_type):
+        name = aspect_type.__name__
+        if name == "UpstreamLineageClass" and entity_urn == FEATURES:
+            class _A:
+                fineGrainedLineages = self.fine_grained
+            return _A()
+        return None
+
+
+FEATURES = "urn:li:dataset:(urn:li:dataPlatform:feast,fiction-retail.customer_ltv_features,PROD)"
+
+
+class FineGrained:
+    def __init__(self, upstreams, downstreams, transform):
+        self.upstreams = upstreams
+        self.downstreams = downstreams
+        self.transformOperation = transform
+
+
+def _guardian_with_features():
+    import datahub.emitter.mce_builder as b
+
+    edges = {
+        CUSTOMERS: [FEATURES],
+        FEATURES: [LTV_JOB],
+        LTV_JOB: [LTV_MODEL],
+    }
+    fg = [FineGrained(
+        [b.make_schema_field_urn(CUSTOMERS, "email")],
+        [b.make_schema_field_urn(FEATURES, "email_domain")],
+        "SPLIT(email,'@')[1]",
+    )]
+    graph = FullGraph(fine_grained=fg, edges=edges)
+    return ModelGuardian(graph=graph, emitter=RecordingEmitter())
+
+
+def test_dropping_a_feature_source_column_blocks_and_names_the_feature():
+    g = _guardian_with_features()
+    report = g.evaluate_schema_change(
+        CUSTOMERS,
+        [{"name": "id", "type": "VARCHAR"}, {"name": "email", "type": "VARCHAR"}],
+        [{"name": "id", "type": "VARCHAR"}],
+    )
+    assert report["status"] == "BLOCKED"
+    assert report["impacted_features"][0]["feature"] == "email_domain"
+    # Confirmed by column-level evidence even though the model is 3 hops away.
+    assert report["direct_model_names"] == ["customer_ltv_model"]
+
+
+def test_dropping_an_unused_column_still_blocks_but_names_no_feature():
+    g = _guardian_with_features()
+    report = g.evaluate_schema_change(
+        CUSTOMERS,
+        [{"name": "id", "type": "VARCHAR"}, {"name": "phone", "type": "VARCHAR"}],
+        [{"name": "id", "type": "VARCHAR"}],
+    )
+    assert report["status"] == "BLOCKED"
+    assert report["impacted_features"] == []
+    assert "could not be established" in report["agent"]["ai_report"]
+
+
+def test_non_breaking_change_is_allowed_end_to_end():
+    g = _guardian_with_features()
+    report = g.evaluate_schema_change(
+        CUSTOMERS,
+        [{"name": "id", "type": "VARCHAR"}],
+        [{"name": "id", "type": "VARCHAR"}, {"name": "tier", "type": "VARCHAR"}],
+    )
+    assert report["status"] == "ALLOWED"
+
+
+def test_table_with_no_models_is_allowed_end_to_end():
+    g = ModelGuardian(graph=FullGraph(edges={}), emitter=RecordingEmitter())
+    report = g.evaluate_schema_change(
+        CUSTOMERS,
+        [{"name": "id", "type": "VARCHAR"}, {"name": "email", "type": "VARCHAR"}],
+        [{"name": "id", "type": "VARCHAR"}],
+    )
+    assert report["status"] == "ALLOWED"
+    assert "No downstream ML models" in report["reason"]
+
+
 # --- write-back ---------------------------------------------------------------
 
 class RecordingEmitter:

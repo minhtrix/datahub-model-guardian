@@ -60,16 +60,11 @@ def handle_schema_change(request: SchemaChangeRequest):
     """
     log.info(f"Received schema change event for {request.dataset_urn}")
 
-    # 1. TRACE: Sind ML-Modelle betroffen?
+    guardian = get_guardian()
     try:
-        guardian = get_guardian()
-        downstream = guardian.walk_downstream(request.dataset_urn)
-        depths = {
-            u: d for u, d in downstream.items()
-            if u.startswith("urn:li:mlModel:") or u.startswith("urn:li:mlFeatureTable:")
-        }
-        impacted_models = sorted(depths, key=lambda u: (depths[u], u))
-        direct_models = guardian.direct_ml_models(depths)
+        report = guardian.evaluate_schema_change(
+            request.dataset_urn, request.old_fields, request.new_fields
+        )
     except LineageUnavailable as e:
         # The graph is the only source of truth here. If it is unreachable we
         # cannot say the change is safe, so we fail loudly instead of allowing.
@@ -77,34 +72,11 @@ def handle_schema_change(request: SchemaChangeRequest):
             status_code=503,
             detail=f"DataHub lineage unavailable, refusing to rule on this change: {e}",
         )
-    if not impacted_models:
-        return {"status": "ALLOWED", "reason": "No downstream ML models found."}
-        
-    # 2. ASSESS: Invarianten deterministisch prüfen
-    violations, missing_columns = get_guardian().assess_impact(request.old_fields, request.new_fields, impacted_models)
-    if not violations:
-        return {"status": "ALLOWED", "reason": "Schema changes are non-breaking for downstream ML."}
-        
-    # 3. BLOCK: Kritische Änderungen blockieren und DataHub updaten
-    # Column-level blast radius: which individual features stop being computable.
-    impacted_features = guardian.resolve_impacted_features(
-        request.dataset_urn, missing_columns, downstream
-    )
 
-    # Prefer evidence over distance. If fine-grained lineage proves a model
-    # trains on a feature built from a removed column, that model is confirmed
-    # affected regardless of hop count; hops are only the fallback.
-    confirmed = guardian.models_trained_on_features(impacted_features)
-    if confirmed:
-        direct_models = [m for m in impacted_models if m in set(confirmed)]
+    # Only a block gets written back to DataHub.
+    if report["status"] == "BLOCKED":
+        report = guardian.record_block(report)
 
-    report = guardian.block_change(
-        request.dataset_urn, violations, impacted_models, missing_columns,
-        direct_models, impacted_features,
-    )
-    
-    # Return 422 to inform the calling system (e.g. CI/CD Pipeline) that the change is rejected
-    # In a real webhook, we might just return 200 with the payload, depending on the architecture.
     return report
 
 @app.post("/gate/approve")

@@ -102,20 +102,67 @@ Then press **6. Trigger PR Webhook**.
 | Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
 | DataHub down | `503` — refuses to rule |
 
+## MCP server — ask the guard before you write the migration
+
+The same guard is exposed over the Model Context Protocol, so an agent writing a
+migration can check it *before* opening the pull request instead of finding out
+in CI. Tools call `ModelGuardian` directly, so an agent and the CI webhook get
+their verdict from the same code path.
+
+```bash
+python -m backend.mcp_server           # stdio
+python -m backend.mcp_server --http    # streamable HTTP on :8765
+```
+
+Register it with Claude Code:
+
+```bash
+claude mcp add model-guardian -- python -m backend.mcp_server
+```
+
+Or in `claude_desktop_config.json` / `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "model-guardian": {
+      "command": "python",
+      "args": ["-m", "backend.mcp_server"],
+      "cwd": "/path/to/this/repo",
+      "env": { "DATAHUB_GMS": "http://localhost:8080" }
+    }
+  }
+}
+```
+
+| Tool | Purpose |
+|---|---|
+| `guardian_check_schema_change` | Full before/after schema diff → verdict |
+| `guardian_check_column_drop` | "What breaks if I drop these columns?" — reads the current schema from DataHub itself |
+| `guardian_list_downstream_models` | ML blast radius of a table, with hop distance |
+
+All three are read-only; nothing is written to DataHub. Ask Claude *"what breaks
+if I drop the email column from customers?"* and it answers with the destroyed
+feature, its transform, and the model that trains on it.
+
+When DataHub is unreachable the tools return an error that explicitly says to
+treat the result as *unknown*, never as safe.
+
 ## Tests
 
 ```bash
 python -m pytest tests/ -q
 ```
 
-23 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+33 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
-keeping column-level glossary terms separate from table-level ones, and merging
-tags instead of overwriting them.
+keeping column-level glossary terms separate from table-level ones, merging tags
+instead of overwriting them, and the MCP tool contract.
 
 ## Architecture
 
+- **MCP server:** `backend/mcp_server.py` — the guard as agent-callable tools
 - **Agent API:** FastAPI + DataHub Python SDK (`DataHubGraph.scroll_lineage`,
   `get_aspect`, `DatahubRestEmitter`)
 - **Control Center:** React + Vite. Renders the agent's live response — the panel

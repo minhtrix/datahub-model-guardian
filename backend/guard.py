@@ -404,19 +404,79 @@ def schema_guard_assertion_urn(dataset_urn: str) -> str:
     return builder.make_assertion_urn(f"schema-guard-{digest}")
 
 
-def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str], ml_models: list,
-                 missing_columns: list, direct_models: Optional[list] = None,
-                 impacted_features: Optional[list] = None):
+def evaluate_schema_change(guardian: ModelGuardian, dataset_urn: str,
+                           old_fields: List[Dict], new_fields: List[Dict]) -> Dict[str, Any]:
+    """Decide whether a schema change is safe. Reads only; writes nothing.
+
+    This is the single place the verdict is derived, so the REST webhook and
+    the MCP server cannot drift apart. Callers that also want the decision
+    recorded in DataHub pass the result to `record_block`.
+
+    Raises LineageUnavailable if the graph cannot be reached — never guesses.
     """
-    Reject the change and mark in DataHub.
-    """
+    downstream = guardian.walk_downstream(dataset_urn)
+    depths = {
+        u: d for u, d in downstream.items()
+        if u.startswith("urn:li:mlModel:") or u.startswith("urn:li:mlFeatureTable:")
+    }
+    impacted_models = sorted(depths, key=lambda u: (depths[u], u))
+
+    if not impacted_models:
+        return {
+            "status": "ALLOWED",
+            "dataset": dataset_urn,
+            "reason": "No downstream ML models found.",
+        }
+
+    violations, missing_columns = guardian.assess_impact(old_fields, new_fields, impacted_models)
+    if not violations:
+        return {
+            "status": "ALLOWED",
+            "dataset": dataset_urn,
+            "reason": "Schema changes are non-breaking for downstream ML.",
+            "impacted_model_names": [m.split(',')[-2] for m in impacted_models],
+        }
+
+    impacted_features = guardian.resolve_impacted_features(
+        dataset_urn, missing_columns, downstream
+    )
+
+    # Prefer evidence over distance: a model linked to a removed column by
+    # column-level lineage is confirmed affected however far away it sits.
+    confirmed = guardian.models_trained_on_features(impacted_features)
+    if confirmed:
+        direct_models = [m for m in impacted_models if m in set(confirmed)]
+    else:
+        direct_models = guardian.direct_ml_models(depths)
+
+    agent_analysis = AgentReasoner.analyze_impact(
+        guardian.graph, dataset_urn, missing_columns, impacted_models,
+        direct_models, impacted_features,
+    )
+
+    return {
+        "status": "BLOCKED",
+        "dataset": dataset_urn,
+        "violations": violations,
+        "missing_columns": missing_columns,
+        # Resolved live from the lineage graph, not assumed.
+        "impacted_models": impacted_models,
+        "impacted_model_names": [m.split(',')[-2] for m in impacted_models],
+        "direct_models": direct_models,
+        "direct_model_names": [m.split(',')[-2] for m in direct_models],
+        "impacted_features": impacted_features,
+        "agent": agent_analysis,
+        "required_action": "Human review required via the Control Center.",
+    }
+
+
+def record_block(guardian: ModelGuardian, report: Dict[str, Any]) -> Dict[str, Any]:
+    """Write a BLOCKED verdict back into DataHub as a tag and failed assertion."""
+    dataset_urn = report["dataset"]
+    violations = report["violations"]
+    agent_analysis = report["agent"]
     log.info(f"Blocking change on {dataset_urn}. Violations: {violations}")
 
-    # Use Agent to generate rich context
-    agent_analysis = AgentReasoner.analyze_impact(
-        guardian.graph, dataset_urn, missing_columns, ml_models, direct_models, impacted_features
-    )
-    
     # 1. Apply a Tag to visually mark it as BLOCKED
     merge_tags(
         guardian,
@@ -461,22 +521,9 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
     )
 
     log.info(f"Block action recorded in DataHub for {dataset_urn} as {assertion_urn}")
-    
-    # Return the report for the Human in the Loop (Gate)
-    return {
-        "status": "BLOCKED",
-        "dataset": dataset_urn,
-        "violations": violations,
-        "missing_columns": missing_columns,
-        # Resolved live from the lineage graph, not assumed.
-        "impacted_models": ml_models,
-        "impacted_model_names": [m.split(',')[-2] for m in ml_models],
-        "direct_models": direct_models or [],
-        "direct_model_names": [m.split(',')[-2] for m in (direct_models or [])],
-        "impacted_features": impacted_features or [],
-        "agent": agent_analysis,
-        "required_action": "Human review required via Stitch Control Room."
-    }
 
-# Patch it into ModelGuardian
-ModelGuardian.block_change = block_change
+    return {**report, "assertion": assertion_urn}
+
+# Exposed as methods so callers can work with a guardian instance alone.
+ModelGuardian.evaluate_schema_change = evaluate_schema_change
+ModelGuardian.record_block = record_block
