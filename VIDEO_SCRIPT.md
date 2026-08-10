@@ -77,14 +77,23 @@ curl -X POST http://localhost:8000/webhook/schema-change \
 **Screen:** T2, DataHub's own lineage view — trace `customers` → job → model with
 the cursor. Then cut to T1 showing the two model nodes with their labels.
 
-## 1:30 – 2:00 · Semantics and the verdict
+## 1:30 – 2:05 · Column-level impact (the strongest beat)
 
-> "Then the meaning. `email` carries the glossary term `PII`, attached at the
-> column level. That turns a migration into a governance review — and the agent
-> says so, in a sentence it only writes because the term is really there."
+> "Here's what makes this actionable. Most tools stop at 'a model downstream is
+> affected'. Model Guardian reads DataHub's fine-grained lineage and names the
+> feature: `email_domain`, computed as `SPLIT(email, '@')[1]`, stops being
+> computable. That's what an ML engineer needs to know.
+>
+> And it doesn't guess from graph distance — the model is three hops away
+> through a feature table. It's marked confirmed because a feature it trains on
+> is derived from the dropped column. Evidence, not proximity.
+>
+> The column also carries the glossary term `PII`, so this stops being a
+> migration and becomes a governance review."
 
-**Screen:** T1, Glossary Terms panel (`email → PII`) and the Agent Impact
-Analysis text. Let the report be readable for ~4 seconds.
+**Screen:** T1, the "Features destroyed by this change" table, then the Glossary
+Terms panel (`email → PII`), then the Agent Impact Analysis. Hold the feature
+table for ~4 seconds — it's the shot people will remember.
 
 ## 2:00 – 2:30 · It writes back
 
