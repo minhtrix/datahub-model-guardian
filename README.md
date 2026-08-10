@@ -102,6 +102,48 @@ Then press **6. Trigger PR Webhook**.
 | Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
 | DataHub down | `503` — refuses to rule |
 
+## It blocks a real pull request
+
+[PR #1](https://github.com/minhtrix/datahub-model-guardian/pull/1) in this repo
+is a live demonstration. It drops `customers.email` in a migration, and the
+merge button is unavailable because Model Guardian posted a failing status:
+
+```
+model-guardian/schema — failure
+Dropping email destroys feature(s) email_domain; breaks customer_ltv_model
+```
+
+`model-guardian/schema` is a required status check on `main`, so
+`mergeStateStatus` is `BLOCKED` until the verdict changes. Approving the
+override flips the same status to success — with the reason on it, so a green
+check never misrepresents an accepted risk as "nothing was wrong":
+
+```
+model-guardian/schema — success
+Override by minh: accepted risk, ML team migrating
+```
+
+Point the webhook at a commit by adding `repo` and `commit_sha`:
+
+```bash
+export GITHUB_TOKEN=$(gh auth token)   # needs the `repo` scope
+
+curl -X POST http://localhost:8000/webhook/schema-change \
+  -H 'Content-Type: application/json' \
+  -d '{"dataset_urn":"urn:li:dataset:(urn:li:dataPlatform:sqlite,fiction-retail.main.customers,PROD)",
+       "old_fields":[{"name":"customer_id","type":"VARCHAR"},{"name":"email","type":"VARCHAR"}],
+       "new_fields":[{"name":"customer_id","type":"VARCHAR"}],
+       "actor":"dataeng-alice",
+       "repo":"you/your-repo","commit_sha":"<sha>"}'
+```
+
+**Why commit statuses and not check runs:** GitHub rejects check-run creation
+from user tokens (`403 You must authenticate via a GitHub App`). Commit statuses
+work with any repo-scoped token and block merges just as hard once required, so
+this path is reproducible without installing an App. If `GITHUB_APP_TOKEN` is
+set the gate switches to check runs automatically and renders the full report,
+including the feature table, on the Checks tab.
+
 ## MCP server — ask the guard before you write the migration
 
 The same guard is exposed over the Model Context Protocol, so an agent writing a
@@ -154,15 +196,17 @@ treat the result as *unknown*, never as safe.
 python -m pytest tests/ -q
 ```
 
-33 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+39 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
 keeping column-level glossary terms separate from table-level ones, merging tags
-instead of overwriting them, and the MCP tool contract.
+instead of overwriting them, the MCP tool contract, and the GitHub gate
+(including GitHub's 140-character status limit).
 
 ## Architecture
 
 - **MCP server:** `backend/mcp_server.py` — the guard as agent-callable tools
+- **GitHub gate:** `backend/github_gate.py` — blocking commit status / check run
 - **Agent API:** FastAPI + DataHub Python SDK (`DataHubGraph.scroll_lineage`,
   `get_aspect`, `DatahubRestEmitter`)
 - **Control Center:** React + Vite. Renders the agent's live response — the panel
@@ -171,9 +215,9 @@ instead of overwriting them, and the MCP tool contract.
 
 ### Honest scope
 
-- The **GitHub panel is a simulation**. The agent produces a real review comment
-  and SQL patch, but nothing is posted to github.com; there is no App
-  installation. Wiring it to a real `check_run` is the obvious next step.
+- The **GitHub gate is real** — see PR #1. The panel inside the Control Center
+  is still a mock rendering of that PR; the blocking status itself is posted to
+  github.com.
 - The **dataset is synthetic** (`fiction-retail`, 10 tables) and the training
   jobs are registered metadata, not running pipelines.
 - Everything read from and written to DataHub is real.

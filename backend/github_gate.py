@@ -43,7 +43,10 @@ def _token() -> Optional[str]:
 def _summarize(report: Dict[str, Any]) -> str:
     """One line that fits GitHub's 140-character status description."""
     if report.get("status") != "BLOCKED":
-        return "No downstream ML impact found."
+        # An override is not the same as "nothing was wrong" — say which it was,
+        # so the green check does not misrepresent an accepted risk.
+        reason = report.get("reason") or "No downstream ML impact found."
+        return reason[: MAX_DESCRIPTION - 1] + "…" if len(reason) > MAX_DESCRIPTION else reason
 
     features = report.get("impacted_features") or []
     models = report.get("direct_model_names") or report.get("impacted_model_names") or []

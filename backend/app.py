@@ -60,6 +60,11 @@ class ApprovalRequest(BaseModel):
     dataset_urn: str
     approver: str
     reason: str
+    # When given, the override also clears the blocking status on GitHub so the
+    # merge button is released — otherwise a human approval in DataHub would
+    # leave CI red and the two systems would disagree.
+    repo: Optional[str] = None
+    commit_sha: Optional[str] = None
 
 @app.post("/webhook/schema-change")
 async def handle_schema_change(request: SchemaChangeRequest):
@@ -103,7 +108,7 @@ async def handle_schema_change(request: SchemaChangeRequest):
     return report
 
 @app.post("/gate/approve")
-def approve_change(request: ApprovalRequest):
+async def approve_change(request: ApprovalRequest):
     """
     GATE: Endpoint for the Human-in-the-Loop to override the block.
     Called by the Stitch UI.
@@ -131,13 +136,29 @@ def approve_change(request: ApprovalRequest):
         f"Overridden by {request.approver}: {request.reason}",
     )
 
-    return {
+    result = {
         "status": "APPROVED",
         "dataset": request.dataset_urn,
         "actor": request.approver,
         "tags": tags,
         "assertion": assertion_urn,
     }
+
+    # Release the merge button, recording who accepted the risk.
+    if request.repo and request.commit_sha:
+        try:
+            result["github"] = await GitHubGate(request.repo).publish(
+                request.commit_sha,
+                {
+                    "status": "ALLOWED",
+                    "reason": f"Override by {request.approver}: {request.reason}",
+                },
+            )
+        except GitHubGateError as e:
+            log.error(f"Could not clear the GitHub status: {e}")
+            result["github"] = {"error": str(e)}
+
+    return result
 
 class ScriptRunRequest(BaseModel):
     script_name: str
