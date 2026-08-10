@@ -16,6 +16,13 @@ const PR_NEW_FIELDS = [
   { name: 'signup_date', type: 'DATE' },
 ]
 
+type ImpactedFeature = {
+  source_column: string
+  feature: string
+  feature_dataset: string
+  transform: string
+}
+
 type AgentAnalysis = {
   ai_report: string
   fix_suggestion: string
@@ -24,6 +31,7 @@ type AgentAnalysis = {
   glossary_terms: string[]
   field_terms_by_column: Record<string, string[]>
   dataset_terms: string[]
+  impacted_features: ImpactedFeature[]
 }
 
 type GuardResponse = {
@@ -34,6 +42,7 @@ type GuardResponse = {
   missing_columns?: string[]
   impacted_model_names?: string[]
   direct_model_names?: string[]
+  impacted_features?: ImpactedFeature[]
   agent?: AgentAnalysis
 }
 
@@ -257,7 +266,9 @@ export default function Dashboard() {
                           <span className="node-type">ML MODEL</span>
                           <span>{m}</span>
                           <span className="alert-meta" style={{ fontSize: '10px' }}>
-                            {isDirect ? 'trains directly on this table' : 'reached indirectly'}
+                            {isDirect
+                              ? 'confirmed via column-level lineage'
+                              : 'downstream, no column-level link'}
                           </span>
                         </div>
                       )
@@ -284,6 +295,36 @@ export default function Dashboard() {
                         ))
                       : 'No glossary terms on the removed column(s).'}
                   </div>
+
+                  <div className="section-title">Features Destroyed by This Change</div>
+                  {agent.impacted_features?.length ? (
+                    <table className="diff-table" style={{ width: '100%' }}>
+                      <thead>
+                        <tr>
+                          <th>Column</th>
+                          <th>Feature</th>
+                          <th>Transform</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(agent.impacted_features ?? []).map((f, i) => (
+                          <tr key={i}>
+                            <td>
+                              <code>{f.source_column}</code>
+                            </td>
+                            <td>
+                              <code>{f.feature}</code>
+                            </td>
+                            <td style={{ fontSize: '11px' }}>{f.transform}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <div className="alert-meta">
+                      No column-level lineage recorded for the removed column(s).
+                    </div>
+                  )}
 
                   <div className="section-title">Agent Impact Analysis</div>
                   <div className="ai-typewriter">{agent.ai_report}</div>

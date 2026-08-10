@@ -63,7 +63,11 @@ def handle_schema_change(request: SchemaChangeRequest):
     # 1. TRACE: Sind ML-Modelle betroffen?
     try:
         guardian = get_guardian()
-        depths = guardian.trace_ml_models_with_depth(request.dataset_urn)
+        downstream = guardian.walk_downstream(request.dataset_urn)
+        depths = {
+            u: d for u, d in downstream.items()
+            if u.startswith("urn:li:mlModel:") or u.startswith("urn:li:mlFeatureTable:")
+        }
         impacted_models = sorted(depths, key=lambda u: (depths[u], u))
         direct_models = guardian.direct_ml_models(depths)
     except LineageUnavailable as e:
@@ -82,8 +86,21 @@ def handle_schema_change(request: SchemaChangeRequest):
         return {"status": "ALLOWED", "reason": "Schema changes are non-breaking for downstream ML."}
         
     # 3. BLOCK: Kritische Änderungen blockieren und DataHub updaten
-    report = get_guardian().block_change(
-        request.dataset_urn, violations, impacted_models, missing_columns, direct_models
+    # Column-level blast radius: which individual features stop being computable.
+    impacted_features = guardian.resolve_impacted_features(
+        request.dataset_urn, missing_columns, downstream
+    )
+
+    # Prefer evidence over distance. If fine-grained lineage proves a model
+    # trains on a feature built from a removed column, that model is confirmed
+    # affected regardless of hop count; hops are only the fallback.
+    confirmed = guardian.models_trained_on_features(impacted_features)
+    if confirmed:
+        direct_models = [m for m in impacted_models if m in set(confirmed)]
+
+    report = guardian.block_change(
+        request.dataset_urn, violations, impacted_models, missing_columns,
+        direct_models, impacted_features,
     )
     
     # Return 422 to inform the calling system (e.g. CI/CD Pipeline) that the change is rejected

@@ -28,18 +28,26 @@ DROP_EMAIL = {
 
 
 class StubGuardian:
-    def __init__(self, depths=None, fail=False):
+    def __init__(self, depths=None, fail=False, features=None):
         self.depths = depths if depths is not None else {LTV_MODEL: 2}
         self.fail = fail
+        self.features = features or []
         self.blocked = False
+        self.direct_passed = None
 
-    def trace_ml_models_with_depth(self, dataset_urn):
+    def walk_downstream(self, dataset_urn):
         if self.fail:
             raise LineageUnavailable("connection refused")
-        return self.depths
+        return dict(self.depths)
 
     def direct_ml_models(self, depths):
         return [u for u, d in depths.items() if d <= 2]
+
+    def resolve_impacted_features(self, dataset_urn, removed_columns, downstream):
+        return self.features
+
+    def models_trained_on_features(self, impacted_features):
+        return [f["model"] for f in impacted_features if "model" in f]
 
     def assess_impact(self, old_fields, new_fields, models):
         old = {f["name"] for f in old_fields}
@@ -47,9 +55,15 @@ class StubGuardian:
         missing = sorted(old - new)
         return ([f"CRITICAL: {c} removed" for c in missing], missing)
 
-    def block_change(self, dataset_urn, violations, models, missing, direct=None):
+    def block_change(self, dataset_urn, violations, models, missing, direct=None, features=None):
         self.blocked = True
-        return {"status": "BLOCKED", "dataset": dataset_urn, "violations": violations}
+        self.direct_passed = direct
+        return {
+            "status": "BLOCKED",
+            "dataset": dataset_urn,
+            "violations": violations,
+            "impacted_features": features or [],
+        }
 
 
 @pytest.fixture
@@ -86,6 +100,25 @@ def test_non_breaking_change_is_allowed(client):
     payload = dict(DROP_EMAIL, new_fields=DROP_EMAIL["old_fields"])
     r = c.post("/webhook/schema-change", json=payload)
     assert r.json()["status"] == "ALLOWED"
+
+
+def test_column_level_evidence_overrides_hop_distance(client):
+    """A model four hops out via a feature table is still confirmed affected if
+    fine-grained lineage links it to the dropped column."""
+    guardian = StubGuardian(
+        depths={LTV_MODEL: 4},
+        features=[{
+            "source_column": "email",
+            "feature": "email_domain",
+            "feature_dataset_urn": "urn:li:dataset:(urn:li:dataPlatform:feast,f,PROD)",
+            "transform": "SPLIT(email,'@')[1]",
+            "model": LTV_MODEL,
+        }],
+    )
+    c = client(guardian)
+    r = c.post("/webhook/schema-change", json=DROP_EMAIL)
+    assert r.json()["status"] == "BLOCKED"
+    assert guardian.direct_passed == [LTV_MODEL]
 
 
 def test_unlisted_script_is_rejected(client):

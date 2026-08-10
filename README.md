@@ -19,16 +19,22 @@ DataHub holds.
    real path is
 
    ```
-   dataset  --Consumes-->  dataJob (training run)  --TrainedBy-->  mlModel
+   customers.email  --fineGrainedLineage-->  customer_ltv_features.email_domain
+   customer_ltv_features  --Consumes-->  train_customer_ltv_model  --TrainedBy-->  customer_ltv_model
    ```
 
-   so a single-hop lookup finds nothing. It reports models reached in ≤2 hops as
-   *training directly on this table*, and anything further as *indirect*, because
-   the blast radius genuinely differs.
-4. **Semantic lookup:** it reads the glossary terms attached to the *removed
+   so a single-hop lookup finds nothing.
+4. **Column-level impact:** it reads the fine-grained lineage on each downstream
+   dataset to name the individual **features** computed from the removed column,
+   with their transforms — `customers.email` → `email_domain`,
+   `SPLIT(email,'@')[1]`. Hop distance is not used to judge severity: a model is
+   reported as *confirmed affected* when a feature it trains on is derived from
+   the dropped column, however far away it sits. Models with no column-level
+   link are reported separately as lower confidence.
+5. **Semantic lookup:** it reads the glossary terms attached to the *removed
    column* (`EditableSchemaMetadata`), kept strictly separate from table-level
    terms — a term on the table says nothing about the column.
-5. **Decision:** breaking + downstream models ⇒ **BLOCKED**. The agent writes a
+6. **Decision:** breaking + downstream models ⇒ **BLOCKED**. The agent writes a
    `MLGuardBlocked` tag back onto the dataset and raises a schema Assertion with
    a FAILURE run event, so the block is visible in DataHub's own Validation tab
    and not just in this UI. It proposes a deprecation patch instead of the drop.
@@ -78,7 +84,7 @@ Run the buttons in the Control Center header in order, or from the repo root:
 datahub ingest -c fiction-retail/ingest.yaml   # schema for 10 tables
 python fiction-retail/add_metadata.py          # descriptions + tags
 python fiction-retail/add_lineage.py           # table-to-table lineage
-python fiction-retail/add_ml_models.py         # training jobs + ML models
+python fiction-retail/add_ml_models.py         # feature tables, column lineage, models
 python add_pii_term.py                         # PII term on customers.email
 ```
 
@@ -91,7 +97,7 @@ Then press **6. Trigger PR Webhook**.
 
 | Change | Verdict |
 |---|---|
-| Drop `email` from `customers` | `BLOCKED` — `customer_ltv_model` direct, `demand_forecast_model` indirect |
+| Drop `email` from `customers` | `BLOCKED` — kills feature `email_domain`; `customer_ltv_model` confirmed |
 | Add a column to `customers` | `ALLOWED` — non-breaking |
 | Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
 | DataHub down | `503` — refuses to rule |
@@ -102,7 +108,7 @@ Then press **6. Trigger PR Webhook**.
 python -m pytest tests/ -q
 ```
 
-22 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+23 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
 keeping column-level glossary terms separate from table-level ones, and merging

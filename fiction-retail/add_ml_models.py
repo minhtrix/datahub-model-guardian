@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Register the downstream ML models for the fiction-retail dataset in DataHub.
+Register the ML layer for fiction-retail in DataHub: feature tables with
+column-level lineage, the training jobs, and the models themselves.
 
 Run AFTER ingestion and lineage (from the repository root):
     datahub ingest -c fiction-retail/ingest.yaml
@@ -10,17 +11,24 @@ Run AFTER ingestion and lineage (from the repository root):
 
 Supports: --dry-run
 
-Why a training job sits in the middle
--------------------------------------
-DataHub does not accept an `upstreamLineage` aspect on an mlModel entity
-(GMS answers 422 "Unknown aspect upstreamLineage for entity mlModel").
-The modelled path from a table to a model is therefore:
+The shape being modelled
+------------------------
+    customers.email                     (schemaField)
+        |  fineGrainedLineage, transform "SPLIT(email,'@')[1]"
+        v
+    customer_ltv_features.email_domain  (schemaField)
+        |
+    customer_ltv_features  --Consumes-->  train_customer_ltv_model  (dataJob)
+                                                |  TrainedBy
+                                                v
+                                          customer_ltv_model        (mlModel)
 
-    Dataset  --inputs-->  DataJob (training run)  --trainingJobs-->  MLModel
+Column-level lineage is the point. Table-level lineage only supports "some
+model downstream is affected"; the fine-grained edges let the guard say which
+*feature* dies with the column, which is the thing an ML engineer acts on.
 
-That is what Model Guardian traverses at request time: it never assumes a
-model exists, it walks this graph. Without this script the guard correctly
-reports "no downstream ML models" and allows every schema change.
+DataHub does not accept `upstreamLineage` on an mlModel entity (GMS answers
+422), hence the training job in the middle.
 """
 
 import sys
@@ -29,59 +37,144 @@ import datahub.emitter.mce_builder as builder
 from datahub.emitter.mcp import MetadataChangeProposalWrapper
 from datahub.emitter.rest_emitter import DatahubRestEmitter
 from datahub.metadata.schema_classes import (
+    AuditStampClass,
     DataFlowInfoClass,
     DataJobInfoClass,
     DataJobInputOutputClass,
+    DatasetLineageTypeClass,
+    FineGrainedLineageClass,
+    FineGrainedLineageDownstreamTypeClass,
+    FineGrainedLineageUpstreamTypeClass,
     MLModelPropertiesClass,
+    NumberTypeClass,
+    OtherSchemaClass,
+    SchemaFieldClass,
+    SchemaFieldDataTypeClass,
+    SchemaMetadataClass,
+    StringTypeClass,
+    UpstreamClass,
+    UpstreamLineageClass,
 )
 
 DATAHUB_SERVER = "http://localhost:8080"
-PLATFORM = "sqlite"
-DEFAULT_INSTANCE = "fiction-retail"
+SOURCE_PLATFORM = "sqlite"
+FEATURE_PLATFORM = "feast"
+INSTANCE = "fiction-retail"
 ORCHESTRATOR = "airflow"
 FLOW_ID = "ml_training_pipeline"
 MODEL_PLATFORM = "mlflow"
 
-# model_id -> (description, [tables the training job reads])
-#
-# customer_ltv_model is the one the demo blocks on: it reads `customers`,
-# which is where the PII-tagged `email` column lives.
-ML_MODELS = {
+# feature name -> (source table, source column, transform, type)
+# Every feature declares exactly which column it is computed from; that mapping
+# is what becomes fine-grained lineage in DataHub.
+LTV_FEATURES = {
+    "email_domain": ("customers", "email", "SPLIT(email, '@')[1]", "string"),
+    "tenure_days": ("customers", "signup_date", "DATEDIFF(CURRENT_DATE, signup_date)", "number"),
+    "home_country": ("customers", "country", "UPPER(country)", "string"),
+    "order_count": ("orders", "order_id", "COUNT(order_id) GROUP BY customer_id", "number"),
+    "lifetime_spend": ("orders", "total_amount", "SUM(total_amount) GROUP BY customer_id", "number"),
+    "avg_basket_value": ("order_items", "unit_price", "AVG(unit_price * quantity)", "number"),
+}
+
+FORECAST_FEATURES = {
+    "sku_category": ("products", "category", "LOWER(category)", "string"),
+    "unit_price": ("products", "price", "price", "number"),
+    "stock_on_hand": ("inventory", "quantity_on_hand", "quantity_on_hand", "number"),
+    "reorder_point": ("inventory", "reorder_threshold", "reorder_threshold", "number"),
+    "weekly_units": ("order_items", "quantity", "SUM(quantity) GROUP BY product_id, week", "number"),
+}
+
+MODELS = {
     "customer_ltv_model": (
-        "Predicts 12-month customer lifetime value. Joins order history onto "
-        "customer identity; `customers.email` is the identity join key.",
-        ["customers", "orders", "order_items"],
+        "Predicts 12-month customer lifetime value.",
+        "customer_ltv_features",
+        LTV_FEATURES,
     ),
     "demand_forecast_model": (
         "Forecasts per-SKU weekly demand for warehouse replenishment.",
-        ["products", "inventory", "orders"],
+        "demand_forecast_features",
+        FORECAST_FEATURES,
     ),
 }
 
 
-def dataset_urn(table: str) -> str:
+def source_urn(table: str) -> str:
     # Must match what the sqlalchemy source emits: <instance>.<schema>.<table>
-    return builder.make_dataset_urn(
-        platform=PLATFORM,
-        name=f"{DEFAULT_INSTANCE}.main.{table}",
-        env="PROD",
+    return builder.make_dataset_urn(SOURCE_PLATFORM, f"{INSTANCE}.main.{table}", "PROD")
+
+
+def feature_urn(table: str) -> str:
+    return builder.make_dataset_urn(FEATURE_PLATFORM, f"{INSTANCE}.{table}", "PROD")
+
+
+def field_urn(dataset: str, column: str) -> str:
+    return builder.make_schema_field_urn(dataset, column)
+
+
+def emit_feature_table(emitter, name: str, features: dict) -> None:
+    """Feature table schema plus column-level lineage back to the raw tables."""
+    urn = feature_urn(name)
+    stamp = AuditStampClass(time=0, actor="urn:li:corpuser:datahub")
+
+    fields = [
+        SchemaFieldClass(
+            fieldPath=feat,
+            type=SchemaFieldDataTypeClass(
+                type=NumberTypeClass() if kind == "number" else StringTypeClass()
+            ),
+            nativeDataType="DOUBLE" if kind == "number" else "VARCHAR",
+            description=f"Derived from {table}.{column} via {transform}",
+        )
+        for feat, (table, column, transform, kind) in features.items()
+    ]
+    emitter.emit(
+        MetadataChangeProposalWrapper(
+            entityUrn=urn,
+            aspect=SchemaMetadataClass(
+                schemaName=name,
+                platform=builder.make_data_platform_urn(FEATURE_PLATFORM),
+                version=0,
+                hash="",
+                platformSchema=OtherSchemaClass(rawSchema=""),
+                fields=fields,
+                created=stamp,
+                lastModified=stamp,
+            ),
+        )
+    )
+
+    upstream_tables = sorted({table for table, _, _, _ in features.values()})
+    fine_grained = [
+        FineGrainedLineageClass(
+            upstreamType=FineGrainedLineageUpstreamTypeClass.FIELD_SET,
+            downstreamType=FineGrainedLineageDownstreamTypeClass.FIELD,
+            upstreams=[field_urn(source_urn(table), column)],
+            downstreams=[field_urn(urn, feat)],
+            transformOperation=transform,
+            confidenceScore=1.0,
+        )
+        for feat, (table, column, transform, _) in features.items()
+    ]
+    emitter.emit(
+        MetadataChangeProposalWrapper(
+            entityUrn=urn,
+            aspect=UpstreamLineageClass(
+                upstreams=[
+                    UpstreamClass(dataset=source_urn(t), type=DatasetLineageTypeClass.TRANSFORMED)
+                    for t in upstream_tables
+                ],
+                fineGrainedLineages=fine_grained,
+            ),
+        )
     )
 
 
-def emit_model(emitter, model_id: str, description: str, tables: list, dry_run: bool):
+def emit_model(emitter, model_id: str, description: str, feature_table: str) -> None:
     job_id = f"train_{model_id}"
     flow_urn = builder.make_data_flow_urn(ORCHESTRATOR, FLOW_ID, "PROD")
     job_urn = builder.make_data_job_urn(ORCHESTRATOR, FLOW_ID, job_id, "PROD")
     model_urn = builder.make_ml_model_urn(MODEL_PLATFORM, model_id, "PROD")
-    inputs = [dataset_urn(t) for t in tables]
 
-    if dry_run:
-        print(f"  [dry-run] {model_id}")
-        print(f"            job   {job_urn}")
-        print(f"            reads {', '.join(tables)}")
-        return
-
-    # 1. The pipeline the training job belongs to.
     emitter.emit(
         MetadataChangeProposalWrapper(
             entityUrn=flow_urn,
@@ -92,8 +185,6 @@ def emit_model(emitter, model_id: str, description: str, tables: list, dry_run: 
             ),
         )
     )
-
-    # 2. The training job, and which tables it consumes.
     emitter.emit(
         MetadataChangeProposalWrapper(
             entityUrn=job_urn,
@@ -103,11 +194,11 @@ def emit_model(emitter, model_id: str, description: str, tables: list, dry_run: 
     emitter.emit(
         MetadataChangeProposalWrapper(
             entityUrn=job_urn,
-            aspect=DataJobInputOutputClass(inputDatasets=inputs, outputDatasets=[]),
+            aspect=DataJobInputOutputClass(
+                inputDatasets=[feature_urn(feature_table)], outputDatasets=[]
+            ),
         )
     )
-
-    # 3. The model, linked back to the job that trains it.
     emitter.emit(
         MetadataChangeProposalWrapper(
             entityUrn=model_urn,
@@ -121,24 +212,26 @@ def emit_model(emitter, model_id: str, description: str, tables: list, dry_run: 
         )
     )
 
-    print(f"  {model_id}  <- {job_id}  <- {', '.join(tables)}")
-
 
 def main():
     dry_run = "--dry-run" in sys.argv
     emitter = None if dry_run else DatahubRestEmitter(gms_server=DATAHUB_SERVER)
 
-    print(f"Registering {len(ML_MODELS)} ML models and their training jobs")
-    for model_id, (description, tables) in ML_MODELS.items():
-        emit_model(emitter, model_id, description, tables, dry_run)
+    for model_id, (description, feature_table, features) in MODELS.items():
+        print(f"{model_id}")
+        print(f"  feature table {feature_table} ({len(features)} features)")
+        for feat, (table, column, _, _) in features.items():
+            print(f"    {table}.{column:<18} -> {feat}")
+        if dry_run:
+            continue
+        emit_feature_table(emitter, feature_table, features)
+        emit_model(emitter, model_id, description, feature_table)
 
     if dry_run:
-        print("\nDry run — nothing emitted.")
+        print("\nDry run - nothing emitted.")
     else:
-        print(
-            "\nDone. Dataset -> training job -> model lineage is now in DataHub.\n"
-            "Model Guardian can resolve downstream models from any of these tables."
-        )
+        print("\nColumn-level lineage is in DataHub. Model Guardian can now name")
+        print("the individual features a dropped column would destroy.")
 
 
 if __name__ == "__main__":

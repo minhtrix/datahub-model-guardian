@@ -17,7 +17,8 @@ from datahub.metadata.schema_classes import (
     AssertionResultTypeClass,
     AssertionRunEventClass,
     AssertionRunStatusClass,
-    AuditStampClass
+    AuditStampClass,
+    UpstreamLineageClass,
 )
 import datahub.emitter.mce_builder as builder
 
@@ -57,9 +58,19 @@ class ModelGuardian:
         Returns {model_urn: hop_distance}. Empty when nothing downstream is a
         model — a real answer, not a failure: the caller then allows the change.
         """
+        visited = self.walk_downstream(dataset_urn)
+        ml_models = {
+            u: d for u, d in visited.items()
+            if u.startswith("urn:li:mlModel:") or u.startswith("urn:li:mlFeatureTable:")
+        }
+        log.info(f"Found {len(ml_models)} downstream ML asset(s): {list(ml_models)}")
+        return ml_models
+
+    def walk_downstream(self, dataset_urn: str) -> Dict[str, int]:
+        """Every node downstream of `dataset_urn`, mapped to its hop distance."""
         log.info(f"Tracing downstream lineage for {dataset_urn}")
 
-        ml_models: Dict[str, int] = {}
+        visited: Dict[str, int] = {}
         seen = {dataset_urn}
         frontier = [dataset_urn]
 
@@ -85,17 +96,58 @@ class ModelGuardian:
                     continue
                 seen.add(urn)
                 next_frontier.append(urn)
-                if urn.startswith("urn:li:mlModel:") or urn.startswith("urn:li:mlFeatureTable:"):
-                    ml_models[urn] = hop + 1
+                visited[urn] = hop + 1
 
             frontier = next_frontier
 
-        log.info(f"Found {len(ml_models)} downstream ML asset(s): {list(ml_models)}")
-        return ml_models
+        return visited
 
-    # A model reached within two hops (dataset -> training job -> model) is
-    # trained directly on this table. Anything further away got here through
-    # another table, which is a weaker claim.
+    def resolve_impacted_features(
+        self, dataset_urn: str, removed_columns: List[str], downstream: Dict[str, int]
+    ) -> List[Dict[str, str]]:
+        """Name the individual ML features that die with the removed columns.
+
+        Table-level lineage can only say "a model downstream is affected".
+        The fine-grained lineage on each downstream dataset records which source
+        *column* each feature is computed from, along with the transform, so the
+        guard can report `customers.email -> email_domain` instead of a vague
+        table-level warning. That mapping is the thing an ML engineer acts on.
+
+        schemaField URNs are not indexed by the lineage endpoint, so this reads
+        the fineGrainedLineages off each downstream dataset's upstreamLineage
+        aspect rather than trying to traverse field to field.
+        """
+        wanted = {
+            builder.make_schema_field_urn(dataset_urn, col): col for col in removed_columns
+        }
+        if not wanted:
+            return []
+
+        impacted: List[Dict[str, str]] = []
+        for urn in [u for u in downstream if u.startswith("urn:li:dataset:")]:
+            try:
+                aspect = self.graph.get_aspect(entity_urn=urn, aspect_type=UpstreamLineageClass)
+            except Exception as e:
+                log.warning(f"Could not read fine-grained lineage on {urn}: {e}")
+                continue
+            for fine in (getattr(aspect, "fineGrainedLineages", None) or []):
+                hits = [f for f in (fine.upstreams or []) if f in wanted]
+                if not hits:
+                    continue
+                for downstream_field in (fine.downstreams or []):
+                    impacted.append({
+                        "source_column": wanted[hits[0]],
+                        "feature_dataset": urn.split(",")[1] if "," in urn else urn,
+                        "feature_dataset_urn": urn,
+                        "feature": downstream_field.rsplit(",", 1)[-1].rstrip(")"),
+                        "transform": fine.transformOperation or "",
+                    })
+
+        log.info(f"{len(impacted)} feature(s) derive from the removed column(s)")
+        return impacted
+
+    # Fallback only, for tables with no column-level lineage recorded: a model
+    # within this many hops is treated as directly dependent.
     DIRECT_HOP_LIMIT = 2
 
     def trace_to_ml_models(self, dataset_urn: str) -> List[str]:
@@ -106,6 +158,27 @@ class ModelGuardian:
     def direct_ml_models(self, depths: Dict[str, int]) -> List[str]:
         """Subset of `depths` that trains directly on the changed table."""
         return [u for u, d in depths.items() if d <= self.DIRECT_HOP_LIMIT]
+
+    def models_trained_on_features(self, impacted_features: List[Dict[str, str]]) -> List[str]:
+        """Models that consume a feature derived from a removed column.
+
+        Hop distance stopped being a usable proxy for "directly affected" once
+        feature tables sit between the table and the training job: the model is
+        three hops out but its input genuinely disappears. Confirmed impact is
+        better defined by evidence than by distance — if a feature computed
+        from the dropped column feeds this model, the model is affected, however
+        many hops away it sits.
+        """
+        models: Dict[str, None] = {}
+        for feature_dataset in {f["feature_dataset_urn"] for f in impacted_features}:
+            try:
+                downstream = self.walk_downstream(feature_dataset)
+            except LineageUnavailable:
+                continue
+            for urn in downstream:
+                if urn.startswith("urn:li:mlModel:") or urn.startswith("urn:li:mlFeatureTable:"):
+                    models[urn] = None
+        return sorted(models)
 
     def assess_impact(self, old_fields: List[Dict], new_fields: List[Dict], impacted_models: list):
         """
@@ -129,7 +202,8 @@ class ModelGuardian:
 class AgentReasoner:
     @staticmethod
     def analyze_impact(graph, dataset_urn: str, missing_columns: list, ml_models: list,
-                       direct_models: Optional[list] = None) -> dict:
+                       direct_models: Optional[list] = None,
+                       impacted_features: Optional[list] = None) -> dict:
         """
         Queries DataHub Graph for the real semantics (e.g. Glossary Terms) of the dropped columns
         and generates a dynamic AI impact report.
@@ -204,12 +278,35 @@ class AgentReasoner:
                 "values will shift silently rather than fail loudly."
             )
 
-        lines.append(f"Models training directly on this table: {direct_names}.")
+        # Column-level consequence, when the graph records one. This is the
+        # sharpest thing the agent can say: not "a model is affected" but
+        # "this specific feature stops existing".
+        if impacted_features:
+            described = "; ".join(
+                f"{f['feature']} ({f['transform']})" if f['transform'] else f['feature']
+                for f in impacted_features
+            )
+            lines.append(
+                f"Fine-grained lineage shows {len(impacted_features)} feature(s) computed "
+                f"from the removed column(s): {described}. These stop being computable."
+            )
+        else:
+            lines.append(
+                "No column-level lineage is recorded for the removed column(s), so "
+                "feature-level impact could not be established."
+            )
+
+        if impacted_features:
+            lines.append(
+                f"Models consuming those features: {direct_names}. This is confirmed "
+                f"by column-level lineage, not inferred from table proximity."
+            )
+        else:
+            lines.append(f"Models training directly on this table: {direct_names}.")
         if transitive:
             lines.append(
-                f"Reached indirectly through downstream tables: {transitive_names} "
-                f"(lower confidence - impact depends on whether the column is "
-                f"propagated)."
+                f"Also downstream, without a column-level link to the removed "
+                f"column(s): {transitive_names} (lower confidence)."
             )
         if dataset_terms:
             lines.append(f"Table-level terms (context only): {', '.join(sorted(set(dataset_terms)))}.")
@@ -243,6 +340,7 @@ class AgentReasoner:
             "glossary_terms": all_field_terms,
             "field_terms_by_column": field_terms_by_col,
             "dataset_terms": sorted(set(dataset_terms)),
+            "impacted_features": impacted_features or [],
         }
 
 def merge_tags(guardian: "ModelGuardian", entity_urn: str, add=(), remove=()) -> List[str]:
@@ -307,7 +405,8 @@ def schema_guard_assertion_urn(dataset_urn: str) -> str:
 
 
 def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str], ml_models: list,
-                 missing_columns: list, direct_models: Optional[list] = None):
+                 missing_columns: list, direct_models: Optional[list] = None,
+                 impacted_features: Optional[list] = None):
     """
     Reject the change and mark in DataHub.
     """
@@ -315,7 +414,7 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
 
     # Use Agent to generate rich context
     agent_analysis = AgentReasoner.analyze_impact(
-        guardian.graph, dataset_urn, missing_columns, ml_models, direct_models
+        guardian.graph, dataset_urn, missing_columns, ml_models, direct_models, impacted_features
     )
     
     # 1. Apply a Tag to visually mark it as BLOCKED
@@ -374,6 +473,7 @@ def block_change(guardian: ModelGuardian, dataset_urn: str, violations: List[str
         "impacted_model_names": [m.split(',')[-2] for m in ml_models],
         "direct_models": direct_models or [],
         "direct_model_names": [m.split(',')[-2] for m in (direct_models or [])],
+        "impacted_features": impacted_features or [],
         "agent": agent_analysis,
         "required_action": "Human review required via Stitch Control Room."
     }
