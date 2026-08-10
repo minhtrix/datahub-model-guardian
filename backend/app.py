@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Body
 from pydantic import BaseModel
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from .guard import ModelGuardian, LineageUnavailable
 import logging
 import subprocess
@@ -18,9 +18,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-guardian = ModelGuardian()
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
+
+_guardian: Optional[ModelGuardian] = None
+
+
+def get_guardian() -> ModelGuardian:
+    """Build the guardian on first use.
+
+    Connecting at import time meant the API could not even start unless
+    DataHub was already up, which inverts the intended startup order.
+    """
+    global _guardian
+    if _guardian is None:
+        _guardian = ModelGuardian(os.environ.get("DATAHUB_GMS", "http://localhost:8080"))
+    return _guardian
 
 class SchemaChangeRequest(BaseModel):
     dataset_urn: str
@@ -42,6 +55,7 @@ def handle_schema_change(request: SchemaChangeRequest):
 
     # 1. TRACE: Sind ML-Modelle betroffen?
     try:
+        guardian = get_guardian()
         depths = guardian.trace_ml_models_with_depth(request.dataset_urn)
         impacted_models = sorted(depths, key=lambda u: (depths[u], u))
         direct_models = guardian.direct_ml_models(depths)
@@ -56,12 +70,12 @@ def handle_schema_change(request: SchemaChangeRequest):
         return {"status": "ALLOWED", "reason": "No downstream ML models found."}
         
     # 2. ASSESS: Invarianten deterministisch prüfen
-    violations, missing_columns = guardian.assess_impact(request.old_fields, request.new_fields, impacted_models)
+    violations, missing_columns = get_guardian().assess_impact(request.old_fields, request.new_fields, impacted_models)
     if not violations:
         return {"status": "ALLOWED", "reason": "Schema changes are non-breaking for downstream ML."}
         
     # 3. BLOCK: Kritische Änderungen blockieren und DataHub updaten
-    report = guardian.block_change(
+    report = get_guardian().block_change(
         request.dataset_urn, violations, impacted_models, missing_columns, direct_models
     )
     
@@ -86,7 +100,7 @@ def approve_change(request: ApprovalRequest):
         entityUrn=request.dataset_urn,
         aspect=GlobalTagsClass(tags=[TagAssociationClass(tag="urn:li:tag:MLGuardApproved")]),
     )
-    guardian.emitter.emit(mcp_tag)
+    get_guardian().emitter.emit(mcp_tag)
     
     return {"status": "APPROVED", "dataset": request.dataset_urn, "actor": request.approver}
 

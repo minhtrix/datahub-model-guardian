@@ -29,9 +29,11 @@ class LineageUnavailable(RuntimeError):
 
 
 class ModelGuardian:
-    def __init__(self, gms_server: str = "http://localhost:8080"):
-        self.graph = DataHubGraph(config=DataHubGraphConfig(server=gms_server))
-        self.emitter = DataHubRestEmitter(gms_server)
+    def __init__(self, gms_server: str = "http://localhost:8080", graph=None, emitter=None):
+        # graph/emitter are injectable so the decision logic can be tested
+        # without a live DataHub instance.
+        self.graph = graph if graph is not None else DataHubGraph(config=DataHubGraphConfig(server=gms_server))
+        self.emitter = emitter if emitter is not None else DataHubRestEmitter(gms_server)
         self.actor_urn = "urn:li:corpuser:model_guardian"
 
     MAX_LINEAGE_HOPS = 4

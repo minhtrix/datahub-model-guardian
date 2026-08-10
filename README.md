@@ -95,6 +95,17 @@ Then press **6. Trigger PR Webhook**.
 | Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
 | DataHub down | `503` — refuses to rule |
 
+## Tests
+
+```bash
+python -m pytest tests/ -q
+```
+
+18 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+the suite covers the decision logic: multi-hop traversal, direct vs indirect
+models, cycle termination, refusing to rule on an unreachable graph, and
+keeping column-level glossary terms separate from table-level ones.
+
 ## Architecture
 
 - **Agent API:** FastAPI + DataHub Python SDK (`DataHubGraph.scroll_lineage`,

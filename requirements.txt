@@ -13,3 +13,7 @@ acryl-datahub[sqlalchemy,datahub-rest]==1.6.0.17
 fastapi==0.141.1
 uvicorn[standard]==0.52.1
 pydantic==2.13.4
+
+# Tests (run: python -m pytest tests/ -q). They stub the graph, so no
+# running DataHub is required.
+pytest==9.1.1
