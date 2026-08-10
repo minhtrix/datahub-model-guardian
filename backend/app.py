@@ -8,7 +8,9 @@ from .guard import (
     emit_assertion_result,
     schema_guard_assertion_urn,
 )
+from .github_gate import GitHubGate, GitHubGateError
 from datahub.metadata.schema_classes import AssertionResultTypeClass
+from urllib.parse import quote
 import logging
 import subprocess
 import os
@@ -16,6 +18,8 @@ import sys
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(title="DataHub Model Guardian API")
+
+DATAHUB_UI = os.environ.get("DATAHUB_UI", "http://localhost:9002")
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,6 +51,10 @@ class SchemaChangeRequest(BaseModel):
     old_fields: List[Dict[str, Any]]
     new_fields: List[Dict[str, Any]]
     actor: str
+    # Optional: when the caller is a real CI run, the verdict is published as a
+    # commit status on this SHA so a breaking change blocks the merge button.
+    repo: Optional[str] = None
+    commit_sha: Optional[str] = None
 
 class ApprovalRequest(BaseModel):
     dataset_urn: str
@@ -54,7 +62,7 @@ class ApprovalRequest(BaseModel):
     reason: str
 
 @app.post("/webhook/schema-change")
-def handle_schema_change(request: SchemaChangeRequest):
+async def handle_schema_change(request: SchemaChangeRequest):
     """
     Simulates receiving a webhook when a dataset schema is changed (e.g. via dbt or Airflow).
     """
@@ -76,6 +84,21 @@ def handle_schema_change(request: SchemaChangeRequest):
     # Only a block gets written back to DataHub.
     if report["status"] == "BLOCKED":
         report = guardian.record_block(report)
+
+    # Publish to GitHub when the caller identified a commit. A failure here is
+    # reported but does not change the verdict: the decision is already made
+    # and recorded in DataHub, and swallowing it would hide a broken gate.
+    if request.repo and request.commit_sha:
+        gate = GitHubGate(request.repo)
+        try:
+            report["github"] = await gate.publish(
+                request.commit_sha,
+                report,
+                target_url=DATAHUB_UI + "/dataset/" + quote(request.dataset_urn, safe=""),
+            )
+        except GitHubGateError as e:
+            log.error(f"Could not publish verdict to GitHub: {e}")
+            report["github"] = {"error": str(e)}
 
     return report
 
