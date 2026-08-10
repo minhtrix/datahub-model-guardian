@@ -21,6 +21,9 @@ type ImpactedFeature = {
   feature: string
   feature_dataset: string
   transform: string
+  /** Permutation importance measured during training, read back from DataHub.
+   *  Absent when the model has published no metrics for this feature. */
+  importance?: number
 }
 
 type AgentAnalysis = {
@@ -304,6 +307,7 @@ export default function Dashboard() {
                           <th>Column</th>
                           <th>Feature</th>
                           <th>Transform</th>
+                          <th>Measured importance</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -316,6 +320,22 @@ export default function Dashboard() {
                               <code>{f.feature}</code>
                             </td>
                             <td style={{ fontSize: '11px' }}>{f.transform}</td>
+                            <td style={{ fontSize: '11px' }}>
+                              {typeof f.importance === 'number' ? (
+                                <span
+                                  style={{
+                                    color:
+                                      f.importance >= 0.01 ? 'var(--accent)' : 'inherit',
+                                  }}
+                                >
+                                  {f.importance >= 0 ? '+' : ''}
+                                  {f.importance.toFixed(4)}
+                                  {f.importance < 0.01 && ' (no signal)'}
+                                </span>
+                              ) : (
+                                'not measured'
+                              )}
+                            </td>
                           </tr>
                         ))}
                       </tbody>

@@ -177,6 +177,32 @@ def emit_feature_table(emitter, name: str, features: dict) -> None:
     )
 
 
+def existing_model_measurements(model_urn: str):
+    """Metrics and hyperparameters already published for this model.
+
+    mlModelProperties is a replace-style aspect. Re-running this script used to
+    silently delete everything ml/train.py had measured, so re-seeding the graph
+    quietly turned a model card with real numbers back into an empty shell.
+    Carrying them over keeps re-runs idempotent instead of destructive.
+    """
+    try:
+        from datahub.ingestion.graph.client import DataHubGraph, DataHubGraphConfig
+        from datahub.metadata.schema_classes import MLModelPropertiesClass
+
+        graph = DataHubGraph(config=DataHubGraphConfig(server=DATAHUB_SERVER))
+        props = graph.get_aspect(entity_urn=model_urn, aspect_type=MLModelPropertiesClass)
+    except Exception:
+        return None, None, {}
+
+    if not props:
+        return None, None, {}
+    keep = {
+        k: v for k, v in (props.customProperties or {}).items()
+        if k in {"framework", "training_rows", "feature_window_end", "label_window", "artifact"}
+    }
+    return getattr(props, "trainingMetrics", None), getattr(props, "hyperParams", None), keep
+
+
 def emit_model(emitter, model_id: str, description: str, feature_table: str) -> None:
     job_id = f"train_{model_id}"
     flow_urn = builder.make_data_flow_urn(ORCHESTRATOR, FLOW_ID, "PROD")
@@ -207,6 +233,11 @@ def emit_model(emitter, model_id: str, description: str, feature_table: str) -> 
             ),
         )
     )
+    # Preserve anything a training run already measured.
+    metrics, hyperparams, measured_props = existing_model_measurements(model_urn)
+    if metrics:
+        print(f"    keeping {len(metrics)} published metric(s) from the last training run")
+
     emitter.emit(
         MetadataChangeProposalWrapper(
             entityUrn=model_urn,
@@ -215,7 +246,13 @@ def emit_model(emitter, model_id: str, description: str, feature_table: str) -> 
                 description=description,
                 type="regression",
                 trainingJobs=[job_urn],
-                customProperties={"owner_team": "ML Platform", "sla": "daily batch"},
+                trainingMetrics=metrics,
+                hyperParams=hyperparams,
+                customProperties={
+                    "owner_team": "ML Platform",
+                    "sla": "daily batch",
+                    **measured_props,
+                },
             ),
         )
     )
