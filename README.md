@@ -99,6 +99,7 @@ Then press **6. Trigger PR Webhook**.
 | Change | Verdict |
 |---|---|
 | Drop `email` from `customers` | `BLOCKED` — kills feature `email_domain`; `customer_ltv_model` confirmed |
+| Retype `email` to `INT` | `BLOCKED` — same feature breaks, quietly rather than loudly |
 | Add a column to `customers` | `ALLOWED` — non-breaking |
 | Drop `reason` from `returns` | `ALLOWED` — no downstream ML models |
 | DataHub down | `503` — refuses to rule |
@@ -197,7 +198,7 @@ treat the result as *unknown*, never as safe.
 python -m pytest tests/ -q
 ```
 
-53 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+54 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
 keeping column-level glossary terms separate from table-level ones, merging tags

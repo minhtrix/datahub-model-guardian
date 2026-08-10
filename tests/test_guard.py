@@ -280,6 +280,20 @@ def test_dropping_an_unused_column_still_blocks_but_names_no_feature():
     assert "could not be established" in report["agent"]["ai_report"]
 
 
+def test_retyping_a_column_also_reports_the_feature_it_breaks():
+    """SPLIT(email,'@') does not survive email becoming an INT. Looking only at
+    dropped columns missed exactly the changes that corrupt a model quietly."""
+    g = _guardian_with_features()
+    report = g.evaluate_schema_change(
+        CUSTOMERS,
+        [{"name": "id", "type": "VARCHAR"}, {"name": "email", "type": "VARCHAR"}],
+        [{"name": "id", "type": "VARCHAR"}, {"name": "email", "type": "INT"}],
+    )
+    assert report["status"] == "BLOCKED"
+    assert report["impacted_features"][0]["feature"] == "email_domain"
+    assert "changed type" in report["violations"][0]
+
+
 def test_non_breaking_change_is_allowed_end_to_end():
     g = _guardian_with_features()
     report = g.evaluate_schema_change(

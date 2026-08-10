@@ -498,8 +498,17 @@ def evaluate_schema_change(guardian: ModelGuardian, dataset_urn: str,
             "impacted_model_names": [m.split(',')[-2] for m in impacted_models],
         }
 
+    # A retyped column breaks its features just as surely as a dropped one:
+    # SPLIT(email,'@') does not survive email becoming an INT. Looking only at
+    # removals reported "no column-level lineage" for exactly the changes that
+    # corrupt a model quietly instead of loudly.
+    old_types = {f["name"]: f["type"] for f in old_fields}
+    new_types = {f["name"]: f["type"] for f in new_fields}
+    retyped = [c for c, t in old_types.items() if c in new_types and new_types[c] != t]
+    affected_columns = missing_columns + retyped
+
     impacted_features = guardian.resolve_impacted_features(
-        dataset_urn, missing_columns, downstream
+        dataset_urn, affected_columns, downstream
     )
 
     # Prefer evidence over distance: a model linked to a removed column by
@@ -514,7 +523,7 @@ def evaluate_schema_change(guardian: ModelGuardian, dataset_urn: str,
     guardian.annotate_feature_importance(impacted_features, direct_models)
 
     agent_analysis = AgentReasoner.analyze_impact(
-        guardian.graph, dataset_urn, missing_columns, impacted_models,
+        guardian.graph, dataset_urn, affected_columns, impacted_models,
         direct_models, impacted_features,
     )
 
