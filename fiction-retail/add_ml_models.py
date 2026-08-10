@@ -32,6 +32,7 @@ DataHub does not accept `upstreamLineage` on an mlModel entity (GMS answers
 """
 
 import sys
+from pathlib import Path
 
 import datahub.emitter.mce_builder as builder
 from datahub.emitter.mcp import MetadataChangeProposalWrapper
@@ -64,18 +65,25 @@ ORCHESTRATOR = "airflow"
 FLOW_ID = "ml_training_pipeline"
 MODEL_PLATFORM = "mlflow"
 
-# feature name -> (source table, source column, transform, type)
-# Every feature declares exactly which column it is computed from; that mapping
-# is what becomes fine-grained lineage in DataHub.
+# The LTV feature list is NOT written here. It is read from the module the
+# training pipeline itself imports, so the lineage published to DataHub cannot
+# describe features the pipeline does not compute. Hand-maintaining the two
+# side by side is how catalogs drift into fiction.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ml.features import FEATURE_SPECS  # noqa: E402
+
 LTV_FEATURES = {
-    "email_domain": ("customers", "email", "SPLIT(email, '@')[1]", "string"),
-    "tenure_days": ("customers", "signup_date", "DATEDIFF(CURRENT_DATE, signup_date)", "number"),
-    "home_country": ("customers", "country", "UPPER(country)", "string"),
-    "order_count": ("orders", "order_id", "COUNT(order_id) GROUP BY customer_id", "number"),
-    "lifetime_spend": ("orders", "total_amount", "SUM(total_amount) GROUP BY customer_id", "number"),
-    "avg_basket_value": ("order_items", "unit_price", "AVG(unit_price * quantity)", "number"),
+    spec.name: (
+        spec.source_table,
+        spec.source_column,
+        spec.transform,
+        "number" if spec.kind == "numeric" else "string",
+    )
+    for spec in FEATURE_SPECS.values()
 }
 
+# demand_forecast_model has no trained artifact; these features are metadata
+# only, kept so the guard has a second, weaker-evidence model to reason about.
 FORECAST_FEATURES = {
     "sku_category": ("products", "category", "LOWER(category)", "string"),
     "unit_price": ("products", "price", "price", "number"),

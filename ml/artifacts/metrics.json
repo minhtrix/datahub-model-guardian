@@ -1,0 +1,24 @@
+{
+  "metrics": {
+    "mae": 2054.3107154815116,
+    "rmse": 3405.0893118487656,
+    "r2": 0.3799160063391972
+  },
+  "importances": {
+    "email_domain": -0.0018044975574616374,
+    "tenure_days": 0.44280732836064285,
+    "home_country": 0.00016160037199790532,
+    "order_count": 0.3288369763572597,
+    "lifetime_spend": 0.12814551627127346,
+    "avg_basket_value": 0.040911005242536366
+  },
+  "rows": 24699,
+  "hyperparams": {
+    "max_iter": 300,
+    "learning_rate": 0.06,
+    "max_depth": 6,
+    "min_samples_leaf": 40,
+    "l2_regularization": 1.0,
+    "random_state": 42
+  }
+}

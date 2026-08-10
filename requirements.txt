@@ -17,6 +17,12 @@ pydantic==2.13.4
 # MCP server, so agents can ask the guard directly (backend/mcp_server.py)
 mcp==2.0.0
 
+# The real ML pipeline (ml/): trains customer_ltv_model on the bundled
+# SQLite data and publishes its measured metrics to DataHub.
+scikit-learn==1.9.0
+pandas==3.0.5
+joblib==1.5.3
+
 # Tests (run: python -m pytest tests/ -q). They stub the graph, so no
 # running DataHub is required.
 pytest==9.1.1

@@ -159,6 +159,42 @@ class ModelGuardian:
         """Subset of `depths` that trains directly on the changed table."""
         return [u for u, d in depths.items() if d <= self.DIRECT_HOP_LIMIT]
 
+    def annotate_feature_importance(self, impacted_features: List[Dict[str, Any]],
+                                    model_urns: List[str]) -> None:
+        """Attach each destroyed feature's measured importance, in place.
+
+        ml/train.py publishes permutation importance to DataHub as training
+        metrics named `importance/<feature>`. Reading them back turns a blanket
+        "this is breaking" into advice an engineer can weigh: a feature the
+        model barely uses still crashes the pipeline, but it does not have to
+        block the roadmap — it has to be removed from the training job in the
+        same change.
+
+        Silent when the model has no published metrics; an unmeasured feature
+        is reported as unknown rather than assumed unimportant.
+        """
+        from datahub.metadata.schema_classes import MLModelPropertiesClass
+
+        measured: Dict[str, float] = {}
+        for urn in model_urns:
+            try:
+                props = self.graph.get_aspect(entity_urn=urn, aspect_type=MLModelPropertiesClass)
+            except Exception as e:
+                log.warning(f"Could not read model metrics for {urn}: {e}")
+                continue
+            for metric in (getattr(props, "trainingMetrics", None) or []):
+                name = getattr(metric, "name", "") or ""
+                if not name.startswith("importance/"):
+                    continue
+                try:
+                    measured[name.split("/", 1)[1]] = float(metric.value)
+                except (TypeError, ValueError):
+                    continue
+
+        for feature in impacted_features:
+            if feature["feature"] in measured:
+                feature["importance"] = measured[feature["feature"]]
+
     def models_trained_on_features(self, impacted_features: List[Dict[str, str]]) -> List[str]:
         """Models that consume a feature derived from a removed column.
 
@@ -290,6 +326,31 @@ class AgentReasoner:
                 f"Fine-grained lineage shows {len(impacted_features)} feature(s) computed "
                 f"from the removed column(s): {described}. These stop being computable."
             )
+
+            # Separate "the model needs this" from "the pipeline needs this".
+            # Conflating them either blocks harmless cleanups or waves through
+            # a change that quietly degrades predictions.
+            scored = [f for f in impacted_features if "importance" in f]
+            if scored:
+                ranked = ", ".join(
+                    f"{f['feature']} {f['importance']:+.4f}"
+                    for f in sorted(scored, key=lambda f: -f["importance"])
+                )
+                lines.append(f"Measured permutation importance: {ranked}.")
+                if max(f["importance"] for f in scored) < 0.01:
+                    lines.append(
+                        "None of these features carry measurable signal, so accuracy "
+                        "would not suffer - but the training job reads the column "
+                        "directly and will fail outright. Drop the feature from the "
+                        "pipeline in the same change and this becomes safe."
+                    )
+                else:
+                    top = max(scored, key=lambda f: f["importance"])
+                    lines.append(
+                        f"'{top['feature']}' is load-bearing ({top['importance']:+.4f} R2 "
+                        f"when shuffled); removing it degrades predictions as well as "
+                        f"breaking the job."
+                    )
         else:
             lines.append(
                 "No column-level lineage is recorded for the removed column(s), so "
@@ -448,6 +509,9 @@ def evaluate_schema_change(guardian: ModelGuardian, dataset_urn: str,
         direct_models = [m for m in impacted_models if m in set(confirmed)]
     else:
         direct_models = guardian.direct_ml_models(depths)
+
+    # How much each destroyed feature actually mattered to the model.
+    guardian.annotate_feature_importance(impacted_features, direct_models)
 
     agent_analysis = AgentReasoner.analyze_impact(
         guardian.graph, dataset_urn, missing_columns, impacted_models,

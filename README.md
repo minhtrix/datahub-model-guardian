@@ -86,6 +86,7 @@ python fiction-retail/add_metadata.py          # descriptions + tags
 python fiction-retail/add_lineage.py           # table-to-table lineage
 python fiction-retail/add_ml_models.py         # feature tables, column lineage, models
 python add_pii_term.py                         # PII term on customers.email
+python -m ml.train                             # actually train customer_ltv_model
 ```
 
 All paths are relative to the repository root — the ingest recipe resolves its
@@ -196,12 +197,12 @@ treat the result as *unknown*, never as safe.
 python -m pytest tests/ -q
 ```
 
-39 tests, no DataHub required — the lineage graph and emitter are stubbed, so
+53 tests, no DataHub required — the lineage graph and emitter are stubbed, so
 the suite covers the decision logic: multi-hop traversal, direct vs indirect
 models, cycle termination, refusing to rule on an unreachable graph, and
 keeping column-level glossary terms separate from table-level ones, merging tags
 instead of overwriting them, the MCP tool contract, and the GitHub gate
-(including GitHub's 140-character status limit).
+(including GitHub's 140-character status limit), and the feature contract.
 
 ## Architecture
 
@@ -218,8 +219,10 @@ instead of overwriting them, the MCP tool contract, and the GitHub gate
 - The **GitHub gate is real** — see PR #1. The panel inside the Control Center
   is still a mock rendering of that PR; the blocking status itself is posted to
   github.com.
-- The **dataset is synthetic** (`fiction-retail`, 10 tables) and the training
-  jobs are registered metadata, not running pipelines.
+- `customer_ltv_model` is **really trained** — see the ML pipeline section.
+  `demand_forecast_model` is metadata only, kept so the guard has a second
+  model to reason about with weaker evidence.
+- The **dataset is synthetic** (`fiction-retail`, 10 tables).
 - Everything read from and written to DataHub is real.
 
 ## 3D pitch demo
